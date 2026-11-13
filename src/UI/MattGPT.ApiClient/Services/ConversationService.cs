@@ -264,9 +264,9 @@ public sealed class ConversationService(IHttpClientFactory factory, IAuthFailure
         => PostJsonWithAuthRetryAsync<SummariseQueuedResponse>("/conversations/summarise", cancellationToken);
 
     /// <inheritdoc/>
-    public Task<ConversationRecordResponse?> RequestRecordAsync(string conversationId, CancellationToken cancellationToken = default)
+    public Task<ConversationRecordResponse?> RequestRecordAsync(string conversationId, bool regenerate = false, CancellationToken cancellationToken = default)
         => PostJsonWithAuthRetryAsync<ConversationRecordResponse>(
-            $"/conversations/{Uri.EscapeDataString(conversationId)}/record", cancellationToken);
+            $"/conversations/{Uri.EscapeDataString(conversationId)}/record{(regenerate ? "?regenerate=true" : "")}", cancellationToken);
 
     /// <summary>
     /// POSTs to <paramref name="url"/> with no body and deserializes the JSON response, retrying once

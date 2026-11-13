@@ -185,7 +185,20 @@ public class PostgresConversationRepository(NpgsqlDataSource dataSource, ILogger
         await using var cmd = dataSource.CreateCommand(
             $"UPDATE {TableName} SET data = data || $2::jsonb WHERE conversation_id = $1");
         cmd.Parameters.AddWithValue(conversationId);
-        cmd.Parameters.AddWithValue(JsonSerializer.Serialize(new { record }, SerializerOptions));
+        cmd.Parameters.AddWithValue(JsonSerializer.Serialize(new { record, recordProgress = (RecordProgress?)null }, SerializerOptions));
+
+        await cmd.ExecuteNonQueryAsync(ct);
+    }
+
+    /// <inheritdoc/>
+    public async Task UpdateRecordProgressAsync(string conversationId, RecordProgress? progress, CancellationToken ct = default)
+    {
+        await EnsureSchemaAsync(ct);
+
+        await using var cmd = dataSource.CreateCommand(
+            $"UPDATE {TableName} SET data = data || $2::jsonb WHERE conversation_id = $1");
+        cmd.Parameters.AddWithValue(conversationId);
+        cmd.Parameters.AddWithValue(JsonSerializer.Serialize(new { recordProgress = progress }, SerializerOptions));
 
         await cmd.ExecuteNonQueryAsync(ct);
     }

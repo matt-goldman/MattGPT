@@ -40,9 +40,11 @@ The background pipeline performs the following steps automatically:
 
 ## Exporting a Conversation Record
 
-When viewing an imported conversation, click **Export record** to download a Markdown record of it: the topics discussed, decisions (including any that were later reversed), outputs and open questions.
+When viewing an imported conversation, click **Export record** to download a Markdown record of it. A record is detailed enough that you shouldn't need to reread the conversation: context, outcome, decisions and their reasons, changes of direction and why, key facts and claims (including ones that turned out to be wrong), outputs, problems and fixes, and open questions.
 
-The first time, the record is generated in the background (the button shows **Generating record…**). You'll get a notification when it's ready, and the button then downloads `<title>.md`. Records are separate from the short digests used for search, and generating one never changes search results.
+The first time, the record is generated in the background (the button shows **Generating record…**). You'll get a notification when it's ready, and the button then downloads `<title>.md`. Records are separate from the short digests used for search, and generating one never changes search results. **Regenerate** generates a new record, which replaces the current one only once it's ready.
+
+A long conversation is read in parts, with progress saved after each part, so the button shows how far it has got (for example **Generating record… (40 of 120 messages)**). If generation stops part-way (a timeout, the model running out of context, or a restart), the button changes to **Continue record**, which picks up where it stopped, and **Start over**. The notification says why it stopped. How much is read at once is set by [`Record:MaxPromptChars`](configuration.md#record-settings).
 
 ## Notifications
 
@@ -81,8 +83,8 @@ The API service exposes several endpoints for programmatic access:
 | `POST /conversations/upload` | Upload a conversations JSON file |
 | `POST /conversations/summarise` | Queue digest generation for every conversation without one (background; notifies when done). Each digest is embedded as it's generated |
 | `POST /conversations/{id}/summarise` | Queue digest generation and re-embedding for one conversation |
-| `GET /conversations/{id}/record` | Get a conversation's record: `Ready` (with the Markdown file), `Pending` or `None` |
-| `POST /conversations/{id}/record` | Return the record, or queue its generation (de-duplicated) and return `Pending` |
+| `GET /conversations/{id}/record` | Get a conversation's record: `Ready` (with the Markdown file), `Pending`, `Partial` (stopped part-way; with progress, the last error, and any previous record) or `None` |
+| `POST /conversations/{id}/record` | Return the record, or queue its generation (de-duplicated, continuing from saved progress if any) and return `Pending`. `?regenerate=true` discards saved progress and generates a new record even if one exists |
 | `POST /conversations/embed` | Trigger embedding of conversations that aren't embedded or whose digest is newer than their embedding |
 | `GET /conversations` | List stored conversations |
 | `GET /conversations/{id}` | Get a specific conversation |

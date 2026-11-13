@@ -37,6 +37,7 @@ public static class ServiceExtensions
             builder.Services.AddHostedService<EmbedProcessingService>();
 
             builder.Services.AddScoped<SummarisationService>();
+            builder.Services.Configure<RecordOptions>(builder.Configuration.GetSection(RecordOptions.SectionName));
 
             // On-demand records/digests and bulk digest runs, in the background; de-duplicated.
             builder.Services.AddSingleton<SummaryJobQueue>();

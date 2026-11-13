@@ -79,7 +79,24 @@ internal sealed class FakeConversationRepository : IConversationRepository{
         RecordUpdates.Add((conversationId, record));
         var conv = _conversations.FirstOrDefault(c => c.ConversationId == conversationId);
         if (conv is not null)
+        {
             conv.Record = record;
+            conv.RecordProgress = null;
+        }
+        return Task.CompletedTask;
+    }
+
+    /// <summary>Every checkpoint saved, as a JSON snapshot (the service mutates the live object).</summary>
+    public List<(string Id, string? ProgressJson)> RecordProgressUpdates { get; } = new();
+
+    public Task UpdateRecordProgressAsync(string conversationId, RecordProgress? progress, CancellationToken ct = default)
+    {
+        RecordProgressUpdates.Add((conversationId, progress is null ? null : System.Text.Json.JsonSerializer.Serialize(progress)));
+        var conv = _conversations.FirstOrDefault(c => c.ConversationId == conversationId);
+        if (conv is not null)
+            conv.RecordProgress = progress is null
+                ? null
+                : System.Text.Json.JsonSerializer.Deserialize<RecordProgress>(System.Text.Json.JsonSerializer.Serialize(progress));
         return Task.CompletedTask;
     }
 

@@ -407,6 +407,13 @@ public class StoredConversation
     public string? Record { get; set; }
 
     /// <summary>
+    /// The checkpoint of a record being generated window by window (ADR-017), or null when none is in
+    /// progress. Present only while a long conversation's record is being generated or after a run
+    /// stopped part-way; storing the record clears it.
+    /// </summary>
+    public RecordProgress? RecordProgress { get; set; }
+
+    /// <summary>
     /// The chunking strategy this conversation's stored vectors were built under, or <c>null</c> when it
     /// has never been embedded (or was embedded before the strategy was recorded).
     /// </summary>

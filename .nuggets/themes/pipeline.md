@@ -158,3 +158,31 @@ to the role check. Treating null as not-dialogue would empty every pre-existing 
 `docs/TechnicalReference/export-analysis-raw.md` (role/weight/author-name counts),
 `docs/Backlog/Done/051-defect-tool-results-pollute-embeddings-and-ui.md`
 **Tags:** code-path, gotcha, pipeline, embedding, summarisation, retrieval, import
+
+## 2026-11-13 — Records: windowed generation and checkpoints (ADR-017); what isn't obvious from the code
+
+**Context:** Records came out as digest-like summaries, partly because they shared the digest's
+12k-char budget and long transcripts had their middle cut. Implemented ADR-017.
+**Observation:**
+- Two budgets now: the digest still uses the `MaxPromptChars` const; records use
+  `Record:MaxPromptChars` (`RecordOptions`). The single-pass record path is only taken when the
+  *uncut* transcript fits (`FitsInOnePrompt`), so the head+tail cut in `BuildTranscript` never
+  applies to records any more. Don't "simplify" by calling `BuildRecordPrompt` unconditionally.
+- Record status precedence in `ToRecordResponse` is Pending > Partial > Ready > None. Pending must
+  win or a regeneration in flight offers the record about to be replaced; Partial must win over
+  Ready or an interrupted *regeneration* can't be continued. Partial still carries the old record.
+- Plain `POST /record` continues a checkpoint; only `?regenerate=true` discards it (job
+  `Restart` flag). The queue dedup key ignores `Restart`, so a restart requested while a
+  continue is queued is dropped.
+- Note-taking failures are saved twice: after each window and in the catch. A resume test can
+  therefore pass even if the per-window save is removed; the per-window save is what covers a
+  killed process, and only `LongConversation_IsReadInWindows_…` catches its removal (mutation-checked).
+- `FakeConversationRepository.UpdateRecordProgressAsync` stores a JSON copy, like a real DB.
+  Storing the live object would hide missing saves.
+- An unparseable notes response (prose, no `[TYPE]` lines, no `NONE`) fails the window on purpose,
+  rather than recording nothing. A small model that can't follow the format shows up as a `Partial`
+  record with that error.
+**Pointer:** `src/API/MattGPT.ApiService/Services/RecordNotes.cs` (windows, parsing, notes view,
+fallback render), `SummarisationService.GenerateRecordAsync`, `ConversationsEndpoints.ToRecordResponse`,
+`tests/MattGPT.ApiService.Tests/WindowedRecordTests.cs`
+**Tags:** gotcha, summarisation, pipeline, records

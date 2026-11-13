@@ -36,8 +36,18 @@ public interface IConversationRepository
         string conversationId, string? summary, ConversationSummaryStatus summaryStatus,
         ConversationProcessingStatus? status, CancellationToken ct = default);
 
-    /// <summary>Update the record (<see cref="StoredConversation.Record"/>) of a single conversation. Does not change any status.</summary>
+    /// <summary>
+    /// Update the record (<see cref="StoredConversation.Record"/>) of a single conversation, and clear
+    /// any record generation checkpoint (<see cref="StoredConversation.RecordProgress"/>) in the same
+    /// update: storing a record completes the generation. Does not change any status.
+    /// </summary>
     Task UpdateRecordAsync(string conversationId, string? record, CancellationToken ct = default);
+
+    /// <summary>
+    /// Save (or, with null, clear) the record generation checkpoint of a single conversation. Leaves the
+    /// record itself unchanged.
+    /// </summary>
+    Task UpdateRecordProgressAsync(string conversationId, RecordProgress? progress, CancellationToken ct = default);
 
     /// <summary>
     /// Return up to <paramref name="maxCount"/> imported conversations (not chat session projections)

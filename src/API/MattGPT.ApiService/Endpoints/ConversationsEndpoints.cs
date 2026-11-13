@@ -133,17 +133,32 @@ public static class ConversationsEndpoints
         })
         .WithName("GetConversationRecord");
 
-        // Request the conversation's record: returns it if it exists, otherwise queues generation for
-        // this conversation only (de-duplicated) and returns Pending. The user is notified when it's ready.
+        // Request the conversation's record (ADR-017). Returns it if it exists and nothing is in
+        // progress. Otherwise queues generation for this conversation only (de-duplicated) and returns
+        // Pending: continuing from a saved checkpoint when there is one (a run that stopped part-way),
+        // or starting afresh. With ?regenerate=true, any checkpoint is discarded and generation starts
+        // again even when a record exists; the old record is replaced only when the new one is stored.
+        // The user is notified when it's ready.
         app.MapPost("/conversations/{conversationId}/record", async (
-            string conversationId, IConversationRepository repository, SummaryJobQueue queue, ICurrentUserService currentUser) =>
+            string conversationId, bool? regenerate, IConversationRepository repository, SummaryJobQueue queue, ICurrentUserService currentUser) =>
         {
             var conversation = await repository.GetByIdAsync(conversationId);
             if (conversation is null)
                 return Results.NotFound(new { message = $"Conversation '{conversationId}' not found." });
 
-            if (string.IsNullOrWhiteSpace(conversation.Record))
-                queue.TryEnqueue(new SummaryJobRequest(SummaryJobKind.Record, conversationId, currentUser.UserId));
+            var restart = regenerate == true;
+            if (restart || conversation.RecordProgress is not null || string.IsNullOrWhiteSpace(conversation.Record))
+            {
+                var queued = queue.TryEnqueue(new SummaryJobRequest(SummaryJobKind.Record, conversationId, currentUser.UserId, restart));
+
+                // A restart makes the old checkpoint meaningless; clear it now so the pending state
+                // doesn't report the old run's progress. Only when queued: a job already running owns it.
+                if (queued && restart && conversation.RecordProgress is not null)
+                {
+                    await repository.UpdateRecordProgressAsync(conversationId, null);
+                    conversation.RecordProgress = null;
+                }
+            }
 
             return Results.Ok(ToRecordResponse(conversation, queue));
         })
@@ -477,21 +492,28 @@ public static class ConversationsEndpoints
     /// <summary>Shapes a conversation's record state for the record endpoints.</summary>
     private static object ToRecordResponse(StoredConversation conversation, SummaryJobQueue queue)
     {
-        if (!string.IsNullOrWhiteSpace(conversation.Record))
-        {
-            return new
-            {
-                status      = "Ready",
-                fileName    = ConversationRecordExport.FileName(conversation.Title),
-                markdown    = ConversationRecordExport.BuildMarkdown(conversation),
-            };
-        }
+        // Pending wins over everything, so a regeneration in flight shows as pending rather than
+        // offering the record that is about to be replaced. Partial (a windowed run that stopped
+        // part-way, ADR-017) wins over Ready: the existing record, if any, is still offered with it.
+        var progress = conversation.RecordProgress;
+        var pending = queue.IsPending(SummaryJobKind.Record, conversation.ConversationId);
+        var hasRecord = !string.IsNullOrWhiteSpace(conversation.Record);
+
+        var status = pending ? "Pending"
+            : progress is not null ? "Partial"
+            : hasRecord ? "Ready"
+            : "None";
+
+        var offerRecord = hasRecord && !pending;
 
         return new
         {
-            status      = queue.IsPending(SummaryJobKind.Record, conversation.ConversationId) ? "Pending" : "None",
-            fileName    = (string?)null,
-            markdown    = (string?)null,
+            status              = status,
+            fileName            = offerRecord ? ConversationRecordExport.FileName(conversation.Title) : null,
+            markdown            = offerRecord ? ConversationRecordExport.BuildMarkdown(conversation) : null,
+            processedMessages   = progress?.NextMessageIndex,
+            totalMessages       = progress?.TotalMessages,
+            error               = pending ? null : progress?.LastError,
         };
     }
 

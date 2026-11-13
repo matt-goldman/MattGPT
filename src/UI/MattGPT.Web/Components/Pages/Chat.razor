@@ -41,10 +41,15 @@
         </button>
         @if (_viewingConversationId is not null)
         {
-            <div class="ml-auto shrink-0">
+            <div class="ml-auto shrink-0 flex items-center gap-2">
                 @switch (_recordStatus)
                 {
                     case "Ready":
+                        <LumexButton Size="@Size.Small" Variant="@Variant.Light"
+                                     OnClick="RegenerateRecordAsync"
+                                     title="Generate a new record in the background; it replaces the current one when it's ready">
+                            Regenerate
+                        </LumexButton>
                         <LumexButton Size="@Size.Small" Variant="@Variant.Outlined" Color="@ThemeColor.Primary"
                                      OnClick="DownloadRecordAsync"
                                      title="Download a Markdown record of this conversation">
@@ -54,7 +59,27 @@
                     case "Pending":
                         <LumexButton Size="@Size.Small" Variant="@Variant.Outlined" IsDisabled="true"
                                      title="The record is being generated; you'll be notified when it's ready">
-                            <LumexSpinner Size="@Size.Small" /> Generating record…
+                            <LumexSpinner Size="@Size.Small" /> Generating record…@RecordProgressLabel
+                        </LumexButton>
+                        break;
+                    case "Partial":
+                        <LumexButton Size="@Size.Small" Variant="@Variant.Light"
+                                     OnClick="RegenerateRecordAsync"
+                                     title="Discard the saved progress and generate the record from the beginning">
+                            Start over
+                        </LumexButton>
+                        @if (_record?.Markdown is not null)
+                        {
+                            <LumexButton Size="@Size.Small" Variant="@Variant.Light"
+                                         OnClick="DownloadRecordAsync"
+                                         title="Download the previous record of this conversation">
+                                Export previous
+                            </LumexButton>
+                        }
+                        <LumexButton Size="@Size.Small" Variant="@Variant.Outlined" Color="@ThemeColor.Warning"
+                                     OnClick="RequestRecordAsync"
+                                     title="@($"Record generation stopped part-way: {_record?.Error ?? "interrupted"}. Continue from where it stopped.")">
+                            Continue record@RecordProgressLabel
                         </LumexButton>
                         break;
                     case "None":
@@ -485,8 +510,23 @@
 
     // ── Record export (issue 048) ────────────────────────────────────────────
 
-    /// <summary>"None", "Pending" or "Ready" for the viewed imported conversation; null while unknown.</summary>
+    /// <summary>"None", "Pending", "Partial" or "Ready" for the viewed imported conversation; null while unknown.</summary>
     private string? _recordStatus;
+
+    /// <summary>The last record response, for progress, the last error and whether a previous record exists.</summary>
+    private ConversationRecordResponse? _record;
+
+    /// <summary>" (40 of 120 messages)" while a long conversation's record is being read in parts, else empty.</summary>
+    private string RecordProgressLabel
+        => _record is { ProcessedMessages: { } done, TotalMessages: { } total and > 0 }
+            ? $" ({done} of {total} messages)"
+            : string.Empty;
+
+    private void SetRecord(ConversationRecordResponse? record)
+    {
+        _record = record;
+        _recordStatus = record?.Status;
+    }
     private CancellationTokenSource? _recordPollCts;
     private static readonly TimeSpan RecordPollInterval = TimeSpan.FromSeconds(3);
 
@@ -495,18 +535,18 @@
         _recordPollCts?.Cancel();
         _recordPollCts?.Dispose();
         _recordPollCts = null;
-        _recordStatus = null;
+        SetRecord(null);
     }
 
     private async Task LoadRecordStatusAsync(string conversationId)
     {
         try
         {
-            _recordStatus = (await ConversationService.GetRecordAsync(conversationId))?.Status;
+            SetRecord(await ConversationService.GetRecordAsync(conversationId));
         }
         catch
         {
-            _recordStatus = null; // Hide the button rather than show a wrong state.
+            SetRecord(null); // Hide the button rather than show a wrong state.
         }
 
         if (_recordStatus == "Pending")
@@ -514,13 +554,18 @@
     }
 
     /// <summary>Queues generation of this conversation's record; the button shows it as pending until it's ready.</summary>
-    private async Task RequestRecordAsync()
+    private Task RequestRecordAsync() => RequestRecordCoreAsync(regenerate: false);
+
+    /// <summary>Queues a new record to replace the existing one; the button shows it as pending until it's ready.</summary>
+    private Task RegenerateRecordAsync() => RequestRecordCoreAsync(regenerate: true);
+
+    private async Task RequestRecordCoreAsync(bool regenerate)
     {
         if (_viewingConversationId is not { } conversationId) return;
 
         try
         {
-            _recordStatus = (await ConversationService.RequestRecordAsync(conversationId))?.Status;
+            SetRecord(await ConversationService.RequestRecordAsync(conversationId, regenerate));
         }
         catch (Exception ex)
         {
@@ -528,7 +573,8 @@
             return;
         }
 
-        if (_recordStatus == "Ready")
+        // A regeneration request reports Ready only if the job couldn't be queued; don't auto-download then.
+        if (_recordStatus == "Ready" && !regenerate)
             await DownloadRecordAsync();
         else if (_recordStatus == "Pending")
             StartRecordPolling(conversationId);
@@ -552,13 +598,15 @@
             while (!ct.IsCancellationRequested)
             {
                 await Task.Delay(RecordPollInterval, ct);
-                var status = (await ConversationService.GetRecordAsync(conversationId, ct))?.Status;
-                if (status is null or "Pending" || ct.IsCancellationRequested || _viewingConversationId != conversationId)
+                var record = await ConversationService.GetRecordAsync(conversationId, ct);
+                if (record is null || ct.IsCancellationRequested || _viewingConversationId != conversationId)
                     continue;
 
-                _recordStatus = status;
+                // Keep showing progress while it's pending; stop once it's anything else.
+                SetRecord(record);
                 StateHasChanged();
-                return;
+                if (record.Status != "Pending")
+                    return;
             }
         }
         catch (OperationCanceledException)
@@ -578,10 +626,11 @@
         try
         {
             var record = await ConversationService.GetRecordAsync(conversationId);
-            if (record is { Status: "Ready", FileName: { } fileName, Markdown: { } markdown })
+            // "Partial" may carry the previous record, which is still worth exporting.
+            if (record is { FileName: { } fileName, Markdown: { } markdown })
                 await _jsModule.InvokeVoidAsync("downloadTextFile", fileName, markdown, "text/markdown");
             else
-                _recordStatus = record?.Status;
+                SetRecord(record);
         }
         catch (Exception ex)
         {

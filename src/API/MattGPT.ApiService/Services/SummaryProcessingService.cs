@@ -18,8 +18,12 @@ public enum SummaryJobKind
     Bulk,
 }
 
-/// <summary>A queued summarisation job. <paramref name="UserId"/> receives the completion notification.</summary>
-public record SummaryJobRequest(SummaryJobKind Kind, string? ConversationId, string? UserId);
+/// <summary>
+/// A queued summarisation job. <paramref name="UserId"/> receives the completion notification.
+/// <paramref name="Restart"/> applies to records: discard any saved checkpoint and start again,
+/// rather than continuing from it (ADR-017).
+/// </summary>
+public record SummaryJobRequest(SummaryJobKind Kind, string? ConversationId, string? UserId, bool Restart = false);
 
 /// <summary>
 /// Queue of background summarisation jobs, de-duplicated: a job for a conversation that is already
@@ -125,7 +129,7 @@ public class SummaryProcessingService(
         var id = request.ConversationId!;
         try
         {
-            var conversation = await summariser.GenerateRecordAsync(id, ct);
+            var conversation = await summariser.GenerateRecordAsync(id, request.Restart, ct);
             await notifications.PublishAsync(request.UserId, NotificationKind.RecordReady,
                 "Record ready",
                 $"The record for “{conversation.Title ?? "Untitled"}” is ready to download.",
@@ -135,7 +139,7 @@ public class SummaryProcessingService(
         {
             logger.LogWarning(ex, "Record generation failed for conversation {Id}.", id);
             await notifications.PublishAsync(request.UserId, NotificationKind.RecordFailed,
-                "Record failed",
+                ex is RecordInterruptedException ? "Record incomplete" : "Record failed",
                 $"The record could not be generated: {ex.Message}",
                 NotificationPublisher.ConversationLink(id), ct);
         }

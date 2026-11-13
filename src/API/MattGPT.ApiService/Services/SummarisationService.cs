@@ -2,6 +2,7 @@ using System.Text;
 using MattGPT.Contracts.Models;
 using MattGPT.Contracts.Services;
 using Microsoft.Extensions.AI;
+using Microsoft.Extensions.Options;
 
 namespace MattGPT.ApiService.Services;
 
@@ -9,6 +10,20 @@ namespace MattGPT.ApiService.Services;
 /// Result of a summarisation run.
 /// </summary>
 public record SummarisationResult(int Summarised, int Errors, int Skipped);
+
+/// <summary>
+/// A windowed record generation run stopped part-way (ADR-017). Its checkpoint is saved, so generating
+/// the record again continues from <see cref="ProcessedMessages"/>.
+/// </summary>
+public class RecordInterruptedException(string message, int processedMessages, int totalMessages, Exception inner)
+    : Exception(message, inner)
+{
+    /// <summary>Messages read before the run stopped.</summary>
+    public int ProcessedMessages { get; } = processedMessages;
+
+    /// <summary>Messages in the conversation.</summary>
+    public int TotalMessages { get; } = totalMessages;
+}
 
 /// <summary>Outcome of generating one conversation's digest.</summary>
 public enum DigestOutcome
@@ -36,8 +51,11 @@ public class SummarisationService(
     IConversationRepository repository,
     IChatClient chatClient,
     ILogger<SummarisationService> logger,
-    EmbeddingService? embedder = null)
+    EmbeddingService? embedder = null,
+    IOptions<RecordOptions>? recordOptions = null)
 {
+    private readonly RecordOptions _recordOptions = recordOptions?.Value ?? new RecordOptions();
+
     /// <summary>Maximum characters in a single LLM prompt, for both the digest and the record.</summary>
     internal const int MaxPromptChars = 12_000;
 
@@ -65,15 +83,20 @@ public class SummarisationService(
         Summary:
         """;
 
-    private const string RecordFooter = """
+    // The single-pass record prompt. Only used when the whole transcript fits, so the transcript is
+    // never cut; longer conversations are read in windows (ADR-017, RecordNotes).
+    private const string RecordFooter = $"""
 
-        Write a record of this conversation in Markdown, for the user to read later. It must make sense on its own. Cover:
-        - The topics discussed, in the order they came up
-        - Decisions made, including any that were later changed or reversed, and what replaced them
-        - Outputs produced (code, documents, plans, images) and what they were for
-        - Questions left open
-        Keep the length proportional to the conversation: a short exchange needs a few lines, a long working session needs more.
-        Use short headings and bullet points. Do not invent anything that is not in the conversation. Do not add a title; one is added for you.
+        Write a record of this conversation in Markdown.
+
+        {RecordNotes.Definition}
+
+        {RecordNotes.Sections}
+
+        Rules:
+        {RecordNotes.SpecificityRules}
+        - Use only what is in the conversation. Do not invent details, guess at motives or fill gaps.
+        {RecordNotes.LengthRules}
 
         Record:
         """;
@@ -221,28 +244,155 @@ public class SummarisationService(
         Reasoning = new ReasoningOptions { Effort = ReasoningEffort.Medium }
     };
     /// <summary>
-    /// Generates and stores one conversation's record. Changes nothing else: the record is never
-    /// embedded, so this cannot shift retrieval.
+    /// Generates and stores one conversation's record (ADR-017). Changes nothing else: the record is
+    /// never embedded, so this cannot shift retrieval.
     /// </summary>
+    /// <remarks>
+    /// A conversation whose whole transcript fits in <see cref="RecordOptions.MaxPromptChars"/> is
+    /// recorded in one call. A longer one is read in windows, taking notes, with a checkpoint
+    /// (<see cref="StoredConversation.RecordProgress"/>) saved after each; the record is then written
+    /// from the notes. If a checkpoint exists, generation continues from it unless
+    /// <paramref name="restart"/> is set. A previous record is replaced only when the new one is stored.
+    /// </remarks>
     /// <returns>The conversation with its new <see cref="StoredConversation.Record"/>.</returns>
     /// <exception cref="InvalidOperationException">The conversation doesn't exist, has nothing to record, or the model returned nothing.</exception>
-    public async Task<StoredConversation> GenerateRecordAsync(string conversationId, CancellationToken ct = default)
+    /// <exception cref="RecordInterruptedException">A windowed run stopped part-way; its progress is saved.</exception>
+    public async Task<StoredConversation> GenerateRecordAsync(string conversationId, bool restart = false, CancellationToken ct = default)
     {
         var conversation = await repository.GetByIdAsync(conversationId, ct)
             ?? throw new InvalidOperationException($"Conversation '{conversationId}' was not found.");
 
-        var prompt = BuildRecordPrompt(conversation)
-            ?? throw new InvalidOperationException("The conversation has no visible content to record.");
+        var progress = restart ? null : conversation.RecordProgress;
+        if (progress is not null && progress.TotalMessages != conversation.LinearisedMessages.Count)
+        {
+            logger.LogInformation(
+                "Discarding the record checkpoint for conversation {Id}: it was taken against {Then} messages, and there are now {Now}.",
+                conversationId, progress.TotalMessages, conversation.LinearisedMessages.Count);
+            progress = null;
+        }
 
-        var response = await chatClient.GetResponseAsync(prompt, options: SummarisationOptions,  cancellationToken: ct);
-        var record = response.Text;
-        if (string.IsNullOrWhiteSpace(record))
-            throw new InvalidOperationException("The model returned an empty record.");
+        string record;
+        if (progress is null)
+        {
+            var maxPromptChars = _recordOptions.MaxPromptChars;
+            var prompt = BuildRecordPrompt(conversation, maxPromptChars)
+                ?? throw new InvalidOperationException("The conversation has no visible content to record.");
 
-        await repository.UpdateRecordAsync(conversationId, record.Trim(), ct);
-        conversation.Record = record.Trim();
+            if (FitsInOnePrompt(conversation, maxPromptChars))
+            {
+                record = await CompleteAsync(prompt, "record", ct);
+                return await StoreRecordAsync(conversation, record, ct);
+            }
 
-        logger.LogInformation("Generated record for conversation {Id} ({Chars} chars).", conversationId, conversation.Record.Length);
+            progress = new RecordProgress
+            {
+                TotalMessages   = conversation.LinearisedMessages.Count,
+                StartedAt       = DateTimeOffset.UtcNow,
+                UpdatedAt       = DateTimeOffset.UtcNow,
+            };
+        }
+        else
+        {
+            logger.LogInformation(
+                "Continuing the record for conversation {Id} from message {Next} of {Total} ({Notes} notes so far).",
+                conversationId, progress.NextMessageIndex, progress.TotalMessages, progress.Notes.Count);
+        }
+
+        try
+        {
+            await TakeNotesAsync(conversation, progress, ct);
+            record = await ComposeFromNotesAsync(conversation, progress.Notes, ct);
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            progress.LastError = ex.Message;
+            progress.UpdatedAt = DateTimeOffset.UtcNow;
+            await repository.UpdateRecordProgressAsync(conversationId, progress, CancellationToken.None);
+            conversation.RecordProgress = progress;
+
+            throw new RecordInterruptedException(
+                $"{ex.Message} Progress is saved ({progress.NextMessageIndex} of {progress.TotalMessages} messages read); generating the record again continues from there.",
+                progress.NextMessageIndex, progress.TotalMessages, ex);
+        }
+
+        return await StoreRecordAsync(conversation, record, ct);
+    }
+
+    /// <summary>Reads the conversation from the checkpoint to the end, one window at a time, saving the checkpoint after each.</summary>
+    private async Task TakeNotesAsync(StoredConversation conversation, RecordProgress progress, CancellationToken ct)
+    {
+        var maxPromptChars = _recordOptions.MaxPromptChars;
+        var notesBudget = (int)(maxPromptChars * RecordNotes.NotesShare);
+        var overhead = RecordNotes.NotesPromptOverhead(conversation);
+
+        while (true)
+        {
+            var notesView = RecordNotes.NotesView(progress.Notes, notesBudget);
+            var windowBudget = Math.Max(MinTranscriptChars, maxPromptChars - overhead - notesView.Length);
+
+            var window = RecordNotes.NextWindow(
+                conversation.LinearisedMessages,
+                new RecordPosition(progress.NextMessageIndex, progress.NextCharOffset),
+                windowBudget);
+            if (window is null)
+                break;
+
+            var prompt = RecordNotes.BuildNotesPrompt(conversation, notesView, window, progress.WindowsProcessed + 1);
+            var response = await CompleteAsync(prompt, "notes", ct);
+
+            var (notes, saidNone) = RecordNotes.ParseNotes(response);
+            if (notes.Count == 0 && !saidNone)
+                throw new InvalidOperationException(
+                    $"The model's notes on turns T{window.FirstTurn}–T{window.LastTurn} could not be read (expected lines like \"[DECISION] T12: …\").");
+
+            RecordNotes.Append(progress.Notes, notes);
+            progress.NextMessageIndex = window.Next.MessageIndex;
+            progress.NextCharOffset = window.Next.CharOffset;
+            progress.WindowsProcessed++;
+            progress.LastError = null;
+            progress.UpdatedAt = DateTimeOffset.UtcNow;
+
+            await repository.UpdateRecordProgressAsync(conversation.ConversationId, progress, ct);
+            conversation.RecordProgress = progress;
+
+            logger.LogDebug(
+                "Record notes for conversation {Id}: window {Window} (T{First}–T{Last}) added {Added} notes.",
+                conversation.ConversationId, progress.WindowsProcessed, window.FirstTurn, window.LastTurn, notes.Count);
+        }
+    }
+
+    /// <summary>Writes the record from the complete notes, or renders it without the model when they don't fit in one prompt.</summary>
+    private async Task<string> ComposeFromNotesAsync(StoredConversation conversation, IReadOnlyList<RecordNote> notes, CancellationToken ct)
+    {
+        if (notes.Count == 0)
+            throw new InvalidOperationException("No notes were taken, so there is nothing to write a record from.");
+
+        var prompt = RecordNotes.BuildComposePrompt(conversation, notes);
+        if (prompt.Length <= _recordOptions.MaxPromptChars)
+            return await CompleteAsync(prompt, "record", ct);
+
+        logger.LogWarning(
+            "The notes for conversation {Id} ({Notes} notes, {Chars} chars) are too long to write up in one prompt; rendering the record from them directly.",
+            conversation.ConversationId, notes.Count, prompt.Length);
+        return RecordNotes.RenderWithoutModel(notes);
+    }
+
+    private async Task<string> CompleteAsync(string prompt, string what, CancellationToken ct)
+    {
+        var response = await chatClient.GetResponseAsync(prompt, options: SummarisationOptions, cancellationToken: ct);
+        var text = response.Text;
+        if (string.IsNullOrWhiteSpace(text))
+            throw new InvalidOperationException($"The model returned an empty {what}.");
+        return text.Trim();
+    }
+
+    private async Task<StoredConversation> StoreRecordAsync(StoredConversation conversation, string record, CancellationToken ct)
+    {
+        await repository.UpdateRecordAsync(conversation.ConversationId, record, ct);
+        conversation.Record = record;
+        conversation.RecordProgress = null;
+
+        logger.LogInformation("Generated record for conversation {Id} ({Chars} chars).", conversation.ConversationId, record.Length);
         return conversation;
     }
 
@@ -270,13 +420,25 @@ public class SummarisationService(
                 : "You are summarising a ChatGPT conversation to capture its key information for future reference.",
             conversation, DigestFooter);
 
-    /// <summary>Builds the record prompt from a conversation's messages; null when there is nothing to record.</summary>
-    public static string? BuildRecordPrompt(StoredConversation conversation)
-        => BuildMessagesPrompt(
-            conversation.Source == ConversationSource.ChatSession
-                ? "You are writing a record of a conversation between a user and an AI assistant."
-                : "You are writing a record of a ChatGPT conversation.",
-            conversation, RecordFooter);
+    /// <summary>
+    /// Builds the single-pass record prompt from a conversation's messages within
+    /// <paramref name="maxPromptChars"/>; null when there is nothing to record. Generation only uses it
+    /// when <see cref="FitsInOnePrompt"/>, so the transcript in it is never cut.
+    /// </summary>
+    public static string? BuildRecordPrompt(StoredConversation conversation, int maxPromptChars = MaxPromptChars)
+        => BuildMessagesPrompt(RecordIntro(conversation), conversation, RecordFooter, maxPromptChars);
+
+    /// <summary>Whether the whole, uncut transcript fits in a single record prompt of <paramref name="maxPromptChars"/>.</summary>
+    internal static bool FitsInOnePrompt(StoredConversation conversation, int maxPromptChars)
+    {
+        var header = BuildMessagesHeader(RecordIntro(conversation), conversation);
+        return header.Length + TranscriptLength(conversation.LinearisedMessages) + RecordFooter.Length <= maxPromptChars;
+    }
+
+    private static string RecordIntro(StoredConversation conversation)
+        => conversation.Source == ConversationSource.ChatSession
+            ? "You are writing a detailed record of a conversation between a user and an AI assistant, so that it never needs to be read again. Read the whole transcript before writing."
+            : "You are writing a detailed record of a ChatGPT conversation, so that it never needs to be read again. Read the whole transcript before writing.";
 
     /// <summary>
     /// Builds the digest prompt from a conversation's record. The record has already surfaced the
@@ -300,7 +462,18 @@ public class SummarisationService(
         return header + record + "\n" + DigestFooter;
     }
 
-    private static string? BuildMessagesPrompt(string intro, StoredConversation conversation, string footer)
+    private static string? BuildMessagesPrompt(string intro, StoredConversation conversation, string footer, int maxPromptChars = MaxPromptChars)
+    {
+        var header = BuildMessagesHeader(intro, conversation);
+
+        // The footer's real length is reserved, so editing the instructions can't overrun the limit.
+        var budget = Math.Max(MinTranscriptChars, maxPromptChars - header.Length - footer.Length);
+        var transcript = BuildTranscript(conversation.LinearisedMessages, budget);
+
+        return transcript is null ? null : header + transcript + footer;
+    }
+
+    private static string BuildMessagesHeader(string intro, StoredConversation conversation)
     {
         var header = new StringBuilder()
             .AppendLine(intro)
@@ -308,14 +481,19 @@ public class SummarisationService(
             .Append("Conversation title: ").AppendLine(conversation.Title ?? "(untitled)");
         if (!string.IsNullOrEmpty(conversation.DefaultModelSlug))
             header.Append("Model used: ").AppendLine(conversation.DefaultModelSlug);
-        header.AppendLine().AppendLine("Messages:");
-
-        // The footer's real length is reserved, so editing the instructions can't overrun the limit.
-        var budget = Math.Max(MinTranscriptChars, MaxPromptChars - header.Length - footer.Length);
-        var transcript = BuildTranscript(conversation.LinearisedMessages, budget);
-
-        return transcript is null ? null : header + transcript + footer;
+        return header.AppendLine().AppendLine("Messages:").ToString();
     }
+
+    /// <summary>Length of the transcript <see cref="BuildTranscript"/> renders when nothing is cut.</summary>
+    private static int TranscriptLength(IEnumerable<StoredMessage> messages)
+        => TranscriptLines(messages).Sum(l => l.Length);
+
+    private static IEnumerable<string> TranscriptLines(IEnumerable<StoredMessage> messages)
+        => messages
+            .Where(m => m.IsConversational)
+            .Select(m => (m.Role, Content: string.Join(" ", m.Parts)))
+            .Where(m => !string.IsNullOrWhiteSpace(m.Content))
+            .Select(m => $"{m.Role}: {m.Content}\n");
 
     /// <summary>
     /// Renders the visible messages as <c>role: content</c> lines within <paramref name="budget"/>
@@ -336,12 +514,7 @@ public class SummarisationService(
     {
         // Only dialogue is summarised: tool traffic and scaffolding are excluded, along with
         // empty messages, to focus the digest on actual conversational content.
-        var lines = messages
-            .Where(m => m.IsConversational)
-            .Select(m => (m.Role, Content: string.Join(" ", m.Parts)))
-            .Where(m => !string.IsNullOrWhiteSpace(m.Content))
-            .Select(m => $"{m.Role}: {m.Content}\n")
-            .ToList();
+        var lines = TranscriptLines(messages).ToList();
 
         if (lines.Count == 0)
             return null;

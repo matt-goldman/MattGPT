@@ -240,6 +240,37 @@ public class DigestRecordAndNotificationTests
     }
 
     [Fact]
+    public async Task Record_Regenerated_ReplacesTheExistingRecord()
+    {
+        var repo = new FakeConversationRepository();
+        var conversation = Simple("c1");
+        conversation.Record = "## Old record";
+        repo.Seed([conversation]);
+        var service = new SummarisationService(repo, new FakeChatClient("## New record"), NullLogger<SummarisationService>.Instance);
+
+        var result = await service.GenerateRecordAsync("c1");
+
+        Assert.Equal("## New record", result.Record);
+        Assert.Equal(("c1", "## New record"), Assert.Single(repo.RecordUpdates));
+    }
+
+    [Fact]
+    public async Task Record_RegenerationFailure_KeepsTheExistingRecord()
+    {
+        var repo = new FakeConversationRepository();
+        var conversation = Simple("c1");
+        conversation.Record = "## Old record";
+        repo.Seed([conversation]);
+        var service = new SummarisationService(repo, new ThrowingChatClient(new HttpRequestException("LLM down")),
+            NullLogger<SummarisationService>.Instance);
+
+        await Assert.ThrowsAsync<HttpRequestException>(() => service.GenerateRecordAsync("c1"));
+
+        Assert.Empty(repo.RecordUpdates);
+        Assert.Equal("## Old record", conversation.Record);
+    }
+
+    [Fact]
     public void EmbeddingText_NeverIncludesTheRecord()
     {
         var conversation = Simple("c1");
@@ -317,6 +348,23 @@ public class DigestRecordAndNotificationTests
         await SummaryProcessingService.ProcessAsync(new SummaryJobRequest(SummaryJobKind.Record, "c1", null), provider, CancellationToken.None);
 
         Assert.Equal(NotificationKind.RecordFailed, Assert.Single(notifications.Created).Kind);
+    }
+
+    [Fact]
+    public async Task RecordJob_InterruptedPartWay_NotifiesThatTheRecordIsIncomplete_WithItsProgress()
+    {
+        var (provider, repo, notifications, _) = BuildServices(new ThrowingChatClient(new HttpRequestException("timeout")));
+        var longConversation = Conversation("c1", [.. Enumerable.Range(0, 40).Select(i =>
+            Msg(i % 2 == 0 ? "user" : "assistant", new string('x', 600), i))]);
+        repo.Seed([longConversation]);
+
+        await SummaryProcessingService.ProcessAsync(new SummaryJobRequest(SummaryJobKind.Record, "c1", "user-1"), provider, CancellationToken.None);
+
+        var n = Assert.Single(notifications.Created);
+        Assert.Equal(NotificationKind.RecordFailed, n.Kind);
+        Assert.Equal("Record incomplete", n.Title);
+        Assert.Contains("Progress is saved (0 of 40 messages read)", n.Message);
+        Assert.Equal("timeout", longConversation.RecordProgress!.LastError);
     }
 
     [Fact]

@@ -17,8 +17,13 @@ public interface IConversationService
     /// <summary>Returns the state of a conversation's record (with the Markdown when it is ready), or null if the conversation doesn't exist.</summary>
     Task<ConversationRecordResponse?> GetRecordAsync(string conversationId, CancellationToken cancellationToken = default);
 
-    /// <summary>Returns the conversation's record if it exists, otherwise queues its generation and returns "Pending".</summary>
-    Task<ConversationRecordResponse?> RequestRecordAsync(string conversationId, CancellationToken cancellationToken = default);
+    /// <summary>
+    /// Returns the conversation's record if it exists and nothing is in progress. Otherwise queues its
+    /// generation, continuing from saved progress when a previous run stopped part-way, and returns
+    /// "Pending". With <paramref name="regenerate"/>, saved progress is discarded and generation starts
+    /// again even when a record exists; the old record is replaced only if the new one is generated.
+    /// </summary>
+    Task<ConversationRecordResponse?> RequestRecordAsync(string conversationId, bool regenerate = false, CancellationToken cancellationToken = default);
 
     /// <summary>Returns the current status of a background import/embedding job.</summary>
     Task<JobStatusResponse?> GetJobStatusAsync(string jobId, CancellationToken cancellationToken = default);

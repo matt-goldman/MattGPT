@@ -248,6 +248,24 @@ The `Chat` section controls multi-turn chat sessions and when they become memory
 
 A completed session is searchable like an imported conversation, but only by its owner and never from within the same session. Continuing a completed session reactivates it. It is re-summarised and re-embedded when it next completes.
 
+## Record Settings
+
+The `Record` section controls how conversation records (the detailed Markdown export) are generated. See [ADR-017](../Decisions/017-windowed-record-generation-with-checkpoints.md).
+
+```json
+{
+  "Record": {
+    "MaxPromptChars": 12000
+  }
+}
+```
+
+| Setting | Description | Default |
+|---------|-------------|---------|
+| `MaxPromptChars` | Maximum characters in one record-generation prompt. A conversation that fits is recorded in one call; a longer one is read in parts of this size, taking notes, with progress saved after each part | `12000` |
+
+The default (about 3,000 tokens) is safe for small local models. With a large-context model, raise it (for example to `200000`): more conversations then fit in one call, and long ones are read in fewer parts. Keep it below the context the model actually has. Ollama, for example, silently cuts off prompts longer than its configured `num_ctx`.
+
 ## Authentication Settings
 
 The `Auth` section controls whether authentication is required and which provider handles it.

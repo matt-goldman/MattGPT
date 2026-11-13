@@ -182,7 +182,17 @@ public class ConversationRepository : IConversationRepository
     public async Task UpdateRecordAsync(string conversationId, string? record, CancellationToken ct = default)
     {
         var filter = Builders<StoredConversation>.Filter.Eq(x => x.ConversationId, conversationId);
-        var update = Builders<StoredConversation>.Update.Set(x => x.Record, record);
+        var update = Builders<StoredConversation>.Update
+            .Set(x => x.Record, record)
+            .Set(x => x.RecordProgress, null);
+        await _collection.UpdateOneAsync(filter, update, cancellationToken: ct);
+    }
+
+    /// <inheritdoc/>
+    public async Task UpdateRecordProgressAsync(string conversationId, RecordProgress? progress, CancellationToken ct = default)
+    {
+        var filter = Builders<StoredConversation>.Filter.Eq(x => x.ConversationId, conversationId);
+        var update = Builders<StoredConversation>.Update.Set(x => x.RecordProgress, progress);
         await _collection.UpdateOneAsync(filter, update, cancellationToken: ct);
     }
 

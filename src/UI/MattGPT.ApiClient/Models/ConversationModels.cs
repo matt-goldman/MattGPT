@@ -36,9 +36,19 @@ public record JobStatusResponse(
 
 /// <summary>
 /// A conversation's record for export. <see cref="Status"/> is "Ready" (with <see cref="FileName"/> and
-/// <see cref="Markdown"/>), "Pending" (being generated) or "None".
+/// <see cref="Markdown"/>), "Pending" (being generated), "Partial" (a long conversation's generation
+/// stopped part-way, with its progress saved; requesting the record again continues it) or "None".
+/// A previous record, if any, is still offered with "Partial". <see cref="ProcessedMessages"/> and
+/// <see cref="TotalMessages"/> report the progress of a windowed run (ADR-017); <see cref="Error"/> is
+/// why it last stopped.
 /// </summary>
-public record ConversationRecordResponse(string Status, string? FileName, string? Markdown);
+public record ConversationRecordResponse(
+    string Status,
+    string? FileName,
+    string? Markdown,
+    int? ProcessedMessages = null,
+    int? TotalMessages = null,
+    string? Error = null);
 
 /// <summary>Summary of an imported conversation as shown in the sidebar.</summary>
 public record ImportedConversationItem(string ConversationId, string? Title, double? CreateTime, double? UpdateTime, int MessageCount);
