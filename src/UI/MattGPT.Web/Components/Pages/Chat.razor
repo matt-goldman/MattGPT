@@ -25,8 +25,11 @@
                  ActiveConversationId="@_viewingConversationId"
                  OnNewChat="StartNewChat"
                  OnSessionSelected="LoadSession"
-                 OnConversationSelected="LoadImportedConversation" />
+                 OnConversationSelected="LoadImportedConversation"
+                 OnDeleteRequested="@(item => _deleteDialog?.Show(item.Id, item.Title))" />
 </div>
+
+<DeleteConversationDialog @ref="_deleteDialog" OnDeleted="OnConversationDeletedAsync" />
 
 @* Main chat area — full width, never pushed by sidebar *@
 <div class="flex h-[calc(100vh-64px)] flex-col">
@@ -39,10 +42,10 @@
                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16" />
             </svg>
         </button>
-        @if (_viewingConversationId is not null)
+        @if (_viewingConversationId is not null || _sessionId is not null)
         {
             <div class="ml-auto shrink-0 flex items-center gap-2">
-                @switch (_recordStatus)
+                @switch (_viewingConversationId is null ? null : _recordStatus)
                 {
                     case "Ready":
                         <LumexButton Size="@Size.Small" Variant="@Variant.Light"
@@ -90,6 +93,12 @@
                         </LumexButton>
                         break;
                 }
+                <LumexButton Size="@Size.Small" Variant="@Variant.Light" Color="@ThemeColor.Danger"
+                             IsDisabled="@_isThinking"
+                             OnClick="RequestDeleteCurrent"
+                             title="Delete this conversation and its embeddings">
+                    Delete
+                </LumexButton>
             </div>
         }
     </div>
@@ -321,6 +330,7 @@
     private string? _sessionTitle;
     private bool _sidebarOpen;
     private ChatSidebar? _sidebar;
+    private DeleteConversationDialog? _deleteDialog;
     private CancellationTokenSource? _streamCts;
 
     // When viewing an imported conversation read-only.
@@ -376,6 +386,24 @@
     }
 
     private void ToggleSidebar() => _sidebarOpen = !_sidebarOpen;
+
+    /// <summary>Asks to delete whatever is open: the imported conversation being viewed, or the chat session.</summary>
+    private void RequestDeleteCurrent()
+    {
+        if (_viewingConversationId is { } conversationId)
+            _deleteDialog?.Show(conversationId, _viewingTitle);
+        else if (_sessionId is { } sessionId)
+            _deleteDialog?.Show(sessionId.ToString(), _sessionTitle);
+    }
+
+    private async Task OnConversationDeletedAsync(string id)
+    {
+        _sidebar?.Remove(id);
+
+        // If what was deleted is open, there is nothing left to show.
+        if (id == _viewingConversationId || id == _sessionId?.ToString())
+            await StartNewChat();
+    }
 
     private async Task ScrollToTop()
     {

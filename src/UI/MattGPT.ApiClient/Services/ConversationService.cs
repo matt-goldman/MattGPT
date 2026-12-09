@@ -128,6 +128,28 @@ public sealed class ConversationService(IHttpClientFactory factory, IAuthFailure
     }
 
     /// <inheritdoc/>
+    public async Task<bool> DeleteConversationAsync(string conversationId, CancellationToken cancellationToken = default)
+    {
+        var client = CreateClient();
+        var path = $"/conversations/{Uri.EscapeDataString(conversationId)}";
+
+        var response = await client.DeleteAsync(path, cancellationToken);
+        if (response.StatusCode == System.Net.HttpStatusCode.Unauthorized)
+        {
+            response.Dispose();
+            if (!await authFailureHandler.HandleAsync(cancellationToken)) return false;
+            response = await client.DeleteAsync(path, cancellationToken);
+        }
+
+        using (response)
+        {
+            if (response.StatusCode == System.Net.HttpStatusCode.NotFound) return false;
+            response.EnsureSuccessStatusCode();
+            return true;
+        }
+    }
+
+    /// <inheritdoc/>
     public async Task RenameProjectAsync(string templateId, string name, CancellationToken cancellationToken = default)
     {
         var client = CreateClient();

@@ -189,6 +189,7 @@
                 </section>
             </LumexTab>
             <LumexTab Title="Diagnostics">
+                <DeleteConversationDialog @ref="_deleteDialog" OnDeleted="OnConversationDeletedAsync" />
                 <section class="mb-8">
                     <div class="flex items-center justify-between mb-2">
                         <h2 class="text-lg font-semibold">Pipeline diagnostics</h2>
@@ -305,6 +306,7 @@
                                             <th class="text-center font-medium px-3 py-2">Summary</th>
                                             <th class="text-left font-medium px-3 py-2">Chunks</th>
                                             <th class="text-left font-medium px-3 py-2">Updated</th>
+                                            <th class="px-3 py-2"><span class="sr-only">Actions</span></th>
                                         </tr>
                                     </thead>
                                     <tbody>
@@ -322,6 +324,17 @@
                                                     @(row.ChunkingStrategy is null ? "–" : $"{row.ChunkCount ?? 0} × {row.ChunkingStrategy}")
                                                 </td>
                                                 <td class="px-3 py-2 text-default-500">@FormatUnixDate(row.UpdateTime)</td>
+                                                <td class="px-3 py-2 text-right">
+                                                    <button class="p-1 text-default-400 hover:text-danger transition-colors"
+                                                            title="Delete conversation and its embeddings"
+                                                            aria-label="@($"Delete {row.Title ?? row.ConversationId}")"
+                                                            @onclick="@(() => _deleteDialog?.Show(row.ConversationId, row.Title))">
+                                                        <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                                                  d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+                                                        </svg>
+                                                    </button>
+                                                </td>
                                             </tr>
                                         }
                                     </tbody>
@@ -659,6 +672,30 @@
     {
         _page = 1;
         await LoadDiagnosticsAsync();
+    }
+
+    private DeleteConversationDialog? _deleteDialog;
+
+    /// <summary>
+    /// Reloads the summary (counts and vector total change) and the current page, stepping back a page
+    /// if the deleted row was the last one on it.
+    /// </summary>
+    private async Task OnConversationDeletedAsync(string conversationId)
+    {
+        try
+        {
+            _summary = await ConversationService.GetDiagnosticsAsync();
+            await LoadDiagnosticPageAsync();
+            if (_rows.Count == 0 && _page > 1)
+            {
+                _page--;
+                await LoadDiagnosticPageAsync();
+            }
+        }
+        catch (Exception ex)
+        {
+            _diagError = ex.Message;
+        }
     }
 
     private bool _reembedding;

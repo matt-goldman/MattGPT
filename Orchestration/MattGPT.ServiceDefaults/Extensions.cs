@@ -1,3 +1,4 @@
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Diagnostics.HealthChecks;
 using Microsoft.Extensions.DependencyInjection;
@@ -17,6 +18,9 @@ public static class Extensions
 {
     private const string HealthEndpointPath = "/health";
     private const string AlivenessEndpointPath = "/alive";
+
+    // The notification bell polls this every few seconds; tracing each poll buries everything else.
+    private const string NotificationsPollPath = "/notifications";
 
     public static TBuilder AddServiceDefaults<TBuilder>(this TBuilder builder) where TBuilder : IHostApplicationBuilder
     {
@@ -67,14 +71,18 @@ public static class Extensions
             {
                 tracing.AddSource(builder.Environment.ApplicationName)
                     .AddAspNetCoreInstrumentation(tracing =>
-                        // Exclude health check requests from tracing
+                        // Exclude health checks and notification polling from tracing
                         tracing.Filter = context =>
                             !context.Request.Path.StartsWithSegments(HealthEndpointPath)
                             && !context.Request.Path.StartsWithSegments(AlivenessEndpointPath)
+                            && !IsNotificationPoll(context.Request.Method, context.Request.Path)
                     )
                     // Uncomment the following line to enable gRPC instrumentation (requires the OpenTelemetry.Instrumentation.GrpcNetClient package)
                     //.AddGrpcClientInstrumentation()
-                    .AddHttpClientInstrumentation();
+                    .AddHttpClientInstrumentation(tracing =>
+                        // The calling side of the same poll (the web app's request to the API)
+                        tracing.FilterHttpRequestMessage = request =>
+                            !IsNotificationPoll(request.Method.Method, request.RequestUri?.AbsolutePath));
             });
 
         builder.AddOpenTelemetryExporters();
@@ -128,4 +136,12 @@ public static class Extensions
 
         return app;
     }
+
+    /// <summary>
+    /// The notification list poll: <c>GET /notifications</c>. Marking notifications read
+    /// (<c>POST /notifications/read</c>) is a user action and is still traced.
+    /// </summary>
+    private static bool IsNotificationPoll(string method, string? path) =>
+        HttpMethods.IsGet(method)
+        && string.Equals(path?.TrimEnd('/'), NotificationsPollPath, StringComparison.OrdinalIgnoreCase);
 }

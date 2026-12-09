@@ -44,7 +44,8 @@
                     @foreach (var session in _chatSessions)
                     {
                         var isActive = ActiveSessionId == session.SessionId;
-                        <button class="@SidebarItemClass(isActive)"
+                        <div class="flex items-center group @(isActive ? "bg-default-200" : "")">
+                        <button class="@SidebarItemClass(isActive) min-w-0"
                                 @onclick="@(() => OnSessionSelected.InvokeAsync(session.SessionId))">
                             <div class="flex items-center gap-2 min-w-0">
                                 <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4 shrink-0 text-primary" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -56,6 +57,8 @@
                                 </div>
                             </div>
                         </button>
+                        @DeleteButton(session.SessionId.ToString(), session.Title)
+                        </div>
                     }
                 }
             }
@@ -170,7 +173,8 @@
                                     @foreach (var conv in convos)
                                     {
                                         var isActive = ActiveConversationId == conv.ConversationId;
-                                        <button class="@SidebarItemClass(isActive) pl-8"
+                                        <div class="flex items-center group @(isActive ? "bg-default-200" : "")">
+                                        <button class="@SidebarItemClass(isActive) pl-8 min-w-0"
                                                 @onclick="@(() => OnConversationSelected.InvokeAsync(conv.ConversationId))">
                                             <div class="flex items-center gap-2 min-w-0">
                                                 <svg xmlns="http://www.w3.org/2000/svg" class="h-3.5 w-3.5 shrink-0 text-default-300" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -182,6 +186,8 @@
                                                 </div>
                                             </div>
                                         </button>
+                                        @DeleteButton(conv.ConversationId, conv.Title)
+                                        </div>
                                     }
                                 }
                             }
@@ -222,7 +228,8 @@
                     @foreach (var conv in _filteredImported)
                     {
                         var isActive = ActiveConversationId == conv.ConversationId;
-                        <button class="@SidebarItemClass(isActive)"
+                        <div class="flex items-center group @(isActive ? "bg-default-200" : "")">
+                        <button class="@SidebarItemClass(isActive) min-w-0"
                                 @onclick="@(() => OnConversationSelected.InvokeAsync(conv.ConversationId))">
                             <div class="flex items-center gap-2 min-w-0">
                                 <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4 shrink-0 text-default-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -234,6 +241,8 @@
                                 </div>
                             </div>
                         </button>
+                        @DeleteButton(conv.ConversationId, conv.Title)
+                        </div>
                     }
 
                     @if (_importedTotal > _importedConversations.Count)
@@ -265,6 +274,9 @@
     [Parameter] public EventCallback OnNewChat { get; set; }
     [Parameter] public EventCallback<Guid> OnSessionSelected { get; set; }
     [Parameter] public EventCallback<string> OnConversationSelected { get; set; }
+
+    /// <summary>Raised with a conversation (or session) id and title when the user asks to delete it.</summary>
+    [Parameter] public EventCallback<(string Id, string? Title)> OnDeleteRequested { get; set; }
 
     private List<ChatSessionItem> _chatSessions = [];
     private List<ProjectItem> _projects = [];
@@ -503,6 +515,45 @@
             return project.UserName;
         return project.MostRecentTitle ?? "Untitled Project";
     }
+
+    /// <summary>
+    /// Drops a deleted conversation or session from every list without reloading, so paging and
+    /// expanded projects are kept.
+    /// </summary>
+    public void Remove(string id)
+    {
+        _chatSessions.RemoveAll(s => s.SessionId.ToString() == id);
+
+        var removedImported = _importedConversations.RemoveAll(c => c.ConversationId == id);
+        _importedTotal = Math.Max(0, _importedTotal - removedImported);
+
+        foreach (var (templateId, convos) in _projectConversations)
+        {
+            if (convos.RemoveAll(c => c.ConversationId == id) == 0) continue;
+
+            var idx = _projects.FindIndex(p => p.TemplateId == templateId);
+            if (idx >= 0)
+                _projects[idx] = _projects[idx] with { ConversationCount = Math.Max(0, _projects[idx].ConversationCount - 1) };
+        }
+
+        FilterImported();
+        StateHasChanged();
+    }
+
+    /// <summary>A trash button shown beside a sidebar item on hover or keyboard focus.</summary>
+    private RenderFragment DeleteButton(string id, string? title) => __builder =>
+    {
+        <button class="px-2 py-2 opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity text-default-400 hover:text-danger shrink-0"
+                title="Delete"
+                aria-label="@($"Delete {title ?? "conversation"}")"
+                @onclick="@(() => OnDeleteRequested.InvokeAsync((id, title)))"
+                @onclick:stopPropagation="true">
+            <svg xmlns="http://www.w3.org/2000/svg" class="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                      d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+            </svg>
+        </button>
+    };
 
     private static string SidebarItemClass(bool isActive) =>
         $"w-full px-3 py-2 hover:bg-default-100 transition-colors cursor-pointer text-left {(isActive ? "bg-default-200" : "")}";

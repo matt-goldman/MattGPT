@@ -70,6 +70,9 @@ internal sealed class FakeChatSessionRepository : IChatSessionRepository
         return Task.FromResult((long)embedded.Count);
     }
 
+    public Task<bool> DeleteAsync(Guid sessionId, CancellationToken ct = default)
+        => Task.FromResult(_sessions.Remove(sessionId));
+
     public Task<List<ChatSession>> ListRecentAsync(int limit = 50, string? userId = null, CancellationToken ct = default)
     {
         var items = _sessions.Values

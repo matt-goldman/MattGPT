@@ -25,3 +25,22 @@
 - Any new conversation *browse* query must exclude `Source == ChatSession` (Postgres: promoted `source` column), or sessions show up twice in the sidebar.
 - `ChatSessionStatus` needed `[JsonStringEnumConverter]` for the same jsonb_set number/string reason as the pipeline nugget. Any enum written via `jsonb_set` or `||` must carry it.
 **Tags:** code-path, gotcha, chat, embedding, postgres
+
+## 2026-12-09 — Deleting a conversation: one id covers imports and chat sessions; the memory sweep can resurrect a deleted session
+
+**Context:** Adding delete to the chat sidebar/header and the diagnostics table.
+**Path:** `DELETE /conversations/{id}` → `ConversationDeletionService.DeleteAsync`. The id is either an import's `ConversationId` or a session GUID; a session's projection uses the same bare GUID as its `ConversationId`, and vectors are keyed on it too, so one id removes all three (vectors → projection/import doc → session). Ownership is checked by loading both docs and comparing `UserId`; a mismatch is reported as 404, not 403.
+**Ordering:** vectors are deleted first, so a failure leaves the visible doc in place and the delete can be retried. Deleting docs first would leave vectors that are still retrieved (`MemoryRetriever` keeps hits whose doc can't be loaded) and that no visible conversation owns.
+**Race:** `ChatSessionMemoryService.StoreAsync` upserts the projection and vectors *before* `UpdateMemoryStateAsync`. If the session is deleted in between, that run would re-create orphans. It now treats `!applied && GetByIdAsync == null` as "deleted mid-store" and removes what it wrote. Imports have a similar but narrower window in the bulk embed loop (vectors upserted for a doc deleted after the batch was fetched); not handled.
+**Gotcha:** Postgres `GetByIdAsync` returns null for a row that fails to deserialize (see the pipeline nugget), so such a row 404s on delete even though diagnostics lists it (diagnostics uses a field projection).
+**Pointer:** `src/API/MattGPT.ApiService/Services/ConversationDeletionService.cs`, `ChatSessionMemoryService.StoreAsync`, `src/UI/MattGPT.Web/Components/DeleteConversationDialog.razor`
+**Tags:** code-path, gotcha, chat, deletion, embedding
+
+## 2026-12-09 — Checking UI deletes headlessly: the closed dialog keeps the title in the DOM; a second ChatSidebar instance is a red herring
+
+**Context:** The user reported that deleted conversations stay in the chat sidebar until a refresh. I tried to reproduce it headlessly and couldn't (direct load or nav-menu, sidebar or header delete, import or session, open or not, with or without `@rendermode` on `ChatSidebar`).
+**Traps:**
+- `DeleteConversationDialog` keeps the closed `<dialog>` and its "“Title”" text in the DOM, so `getByText(title)` still finds the title after a successful delete. Count sidebar rows (`div.group` with the text) instead. I misread several runs this way.
+- With `@rendermode InteractiveServer` on `ChatSidebar` (inside the already interactive Chat page), logging showed **two** interactive sidebar instances, and `@ref` pointed at only one. That looks like the bug but isn't: the visible list still updated with and without the directive.
+**How to drive it:** Podman runtime: `DOTNET_ASPIRE_CONTAINER_RUNTIME=podman aspire run --non-interactive` from `Orchestration/MattGPT.AppHost`. `aspire describe --non-interactive` lists URLs. `aspire resource webfrontend restart` does **not** rebuild, so `dotnet build src/UI/MattGPT.Web` first. Playwright: `npm i playwright-core` in a scratch dir, launch with `executablePath: '/usr/bin/chromium'`. Postgres password: `podman exec <pg> printenv POSTGRES_PASSWORD`, then `psql -h localhost`. Volumes are persistent (real data), so insert labelled throwaway rows to delete.
+**Tags:** gotcha, ui, blazor, testing, deletion

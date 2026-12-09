@@ -354,6 +354,17 @@ public class PostgresConversationRepository(NpgsqlDataSource dataSource, ILogger
     }
 
     /// <inheritdoc/>
+    public async Task<bool> DeleteAsync(string conversationId, CancellationToken ct = default)
+    {
+        await EnsureSchemaAsync(ct);
+
+        await using var cmd = dataSource.CreateCommand($"DELETE FROM {TableName} WHERE conversation_id = $1");
+        cmd.Parameters.AddWithValue(conversationId);
+
+        return await cmd.ExecuteNonQueryAsync(ct) > 0;
+    }
+
+    /// <inheritdoc/>
     public async Task<StoredConversation?> GetByIdAsync(string conversationId, CancellationToken ct = default)
     {
         await EnsureSchemaAsync(ct);

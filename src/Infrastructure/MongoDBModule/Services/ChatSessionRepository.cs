@@ -45,6 +45,14 @@ public class ChatSessionRepository : IChatSessionRepository
     }
 
     /// <inheritdoc/>
+    public async Task<bool> DeleteAsync(Guid sessionId, CancellationToken ct = default)
+    {
+        var filter = Builders<ChatSession>.Filter.Eq(x => x.SessionId, sessionId);
+        var result = await _collection.DeleteOneAsync(filter, ct);
+        return result.DeletedCount > 0;
+    }
+
+    /// <inheritdoc/>
     public async Task AddMessageAsync(Guid sessionId, ChatSessionMessage message, CancellationToken ct = default)
     {
         var filter = Builders<ChatSession>.Filter.Eq(x => x.SessionId, sessionId);

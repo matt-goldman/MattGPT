@@ -76,6 +76,9 @@ public static class ServiceExtensions
             builder.Services.AddSingleton<ChatSessionMemorySignal>();
             builder.Services.AddHostedService<ChatSessionLifecycleService>();
 
+            // Deleting a conversation or chat session, with its vectors, from the chat and diagnostics views.
+            builder.Services.AddScoped<ConversationDeletionService>();
+
             // Allow large multipart form uploads on this service.
             builder.Services.Configure<FormOptions>(options =>
             {

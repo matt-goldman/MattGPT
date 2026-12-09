@@ -74,7 +74,7 @@ public class ChatSessionMemoryTests
             NullLogger<SummarisationService>.Instance);
 
         var memory = new ChatSessionMemoryService(
-            sessions, conversations, summariser, embedder,
+            sessions, conversations, summariser, embedder, vectorStore,
             Options.Create(new ChatSessionOptions { IdleTimeout = TimeSpan.FromMinutes(30) }),
             new FixedTimeProvider(Now),
             NullLogger<ChatSessionMemoryService>.Instance);
@@ -200,6 +200,23 @@ public class ChatSessionMemoryTests
         Assert.Equal("user-1", upserted.Conversation.UserId);
         Assert.Contains(h.Conversations.StatusUpdates,
             u => u.Id == session.SessionId.ToString() && u.Status == ConversationProcessingStatus.Embedded);
+    }
+
+    [Fact]
+    public async Task Store_SessionDeletedWhileBeingStored_RemovesTheProjectionAndVectorsItWrote()
+    {
+        // Not seeded: the session was deleted after the sweep loaded it.
+        var session = MakeSession(userId: "user-1", status: ChatSessionStatus.Completed,
+            embeddingStatus: ChatSessionEmbeddingStatus.Pending);
+        var h = CreateMemory();
+
+        var embedded = await h.Memory.StoreAsync(session);
+
+        Assert.False(embedded);
+        var id = session.SessionId.ToString();
+        Assert.Single(h.Conversations.Upserted);
+        Assert.Null(await h.Conversations.GetByIdAsync(id));
+        Assert.Contains(id, ((FakeVectorStore)h.VectorStore).Deleted);
     }
 
     [Fact]

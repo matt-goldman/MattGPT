@@ -25,6 +25,7 @@ public class ChatSessionMemoryService(
     IConversationRepository conversations,
     SummarisationService summariser,
     EmbeddingService embedder,
+    IVectorStore vectorStore,
     IOptions<ChatSessionOptions> options,
     TimeProvider timeProvider,
     ILogger<ChatSessionMemoryService> logger)
@@ -116,6 +117,17 @@ public class ChatSessionMemoryService(
 
         var status = embedded ? ChatSessionEmbeddingStatus.Embedded : ChatSessionEmbeddingStatus.Error;
         var applied = await sessions.UpdateMemoryStateAsync(session.SessionId, summary, status, session.Messages.Count, ct);
+
+        if (!applied && await sessions.GetByIdAsync(session.SessionId, ct) is null)
+        {
+            // The session was deleted while being processed, possibly after the delete had already
+            // cleared its projection and vectors. Remove what this run wrote so it isn't left orphaned.
+            logger.LogInformation(
+                "Chat session {SessionId} was deleted while being stored; removing its memory.", session.SessionId);
+            await vectorStore.DeleteAsync(session.SessionId.ToString(), ct);
+            await conversations.DeleteAsync(session.SessionId.ToString(), ct);
+            return false;
+        }
 
         if (!applied)
         {

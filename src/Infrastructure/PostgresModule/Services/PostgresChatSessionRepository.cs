@@ -62,6 +62,17 @@ public class PostgresChatSessionRepository(NpgsqlDataSource dataSource, ILogger<
     }
 
     /// <inheritdoc/>
+    public async Task<bool> DeleteAsync(Guid sessionId, CancellationToken ct = default)
+    {
+        await EnsureSchemaAsync(ct);
+
+        await using var cmd = dataSource.CreateCommand($"DELETE FROM {TableName} WHERE session_id = $1");
+        cmd.Parameters.AddWithValue(sessionId.ToString());
+
+        return await cmd.ExecuteNonQueryAsync(ct) > 0;
+    }
+
+    /// <inheritdoc/>
     public async Task AddMessageAsync(Guid sessionId, ChatSessionMessage message, CancellationToken ct = default)
     {
         await EnsureSchemaAsync(ct);

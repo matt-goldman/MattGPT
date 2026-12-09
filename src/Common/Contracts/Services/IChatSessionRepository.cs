@@ -81,6 +81,13 @@ public interface IChatSessionRepository
     /// </remarks>
     Task<long> ResetEmbeddingStateAsync(CancellationToken ct = default);
 
+    /// <summary>
+    /// Delete a session. Its memory projection (a <see cref="StoredConversation"/> with the same id) and
+    /// its vectors are stored separately and must be removed separately.
+    /// </summary>
+    /// <returns>Whether a session was deleted.</returns>
+    Task<bool> DeleteAsync(Guid sessionId, CancellationToken ct = default);
+
     /// <summary>Return the most recent sessions ordered by <see cref="ChatSession.UpdatedAt"/> descending, scoped to the given user.</summary>
     Task<List<ChatSession>> ListRecentAsync(int limit = 50, string? userId = null, CancellationToken ct = default);
 }

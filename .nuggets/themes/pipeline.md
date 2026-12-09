@@ -186,3 +186,9 @@ to the role check. Treating null as not-dialogue would empty every pre-existing 
 fallback render), `SummarisationService.GenerateRecordAsync`, `ConversationsEndpoints.ToRecordResponse`,
 `tests/MattGPT.ApiService.Tests/WindowedRecordTests.cs`
 **Tags:** gotcha, summarisation, pipeline, records
+
+## 2026-12-09 — A catch-all in GenerateWithRetryAsync spins forever
+
+**Observation:** `GenerateWithRetryAsync` is a `for (;;)` loop whose only exits are a successful return or an exception escaping. An uncaught-everything `catch (Exception)` that logs without rethrowing turns every permanent failure (a 4xx, a context-length error, exhausted retries) into a tight infinite loop. It logs on every spin, so it floods the logs, and two `EmbeddingServiceTests` hang. Failures are logged once by the caller (`LogEmbeddingFailure`, which now includes `ex.GetBaseException().Message` as `Cause`).
+**Pointer:** `src/API/MattGPT.ApiService/Services/EmbeddingService.cs` (`GenerateWithRetryAsync`, `LogEmbeddingFailure`)
+**Tags:** gotcha, pipeline, embedding, logging

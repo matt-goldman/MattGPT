@@ -109,6 +109,13 @@ public interface IConversationRepository
     /// </remarks>
     Task<long> ResetEmbeddingStateAsync(string? userId = null, CancellationToken ct = default);
 
+    /// <summary>
+    /// Delete a single conversation document. Its vectors live in the <see cref="IVectorStore"/> and must
+    /// be removed separately.
+    /// </summary>
+    /// <returns>Whether a document was deleted.</returns>
+    Task<bool> DeleteAsync(string conversationId, CancellationToken ct = default);
+
     /// <summary>Return a single conversation by ID, or null if not found.</summary>
     Task<StoredConversation?> GetByIdAsync(string conversationId, CancellationToken ct = default);
 

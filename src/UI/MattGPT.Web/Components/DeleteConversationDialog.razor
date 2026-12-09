@@ -1,0 +1,97 @@
+@inject IConversationService ConversationService
+
+@* Confirms and performs the deletion of a conversation or chat session (and its embeddings).
+   Shared by the chat page and the diagnostics view. Open it with Show(id, title). *@
+<LumexModal Open="@_open" OpenChanged="OnOpenChanged">
+    <LumexModalContent>
+        <LumexModalHeader Class="flex-col gap-3">
+            <div class="size-10 flex items-center justify-center bg-danger-100 text-danger rounded-full">
+                <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                          d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+                </svg>
+            </div>
+            Delete conversation?
+        </LumexModalHeader>
+        <LumexModalBody>
+            <p>
+                <span class="font-medium">@(string.IsNullOrWhiteSpace(_title) ? "This conversation" : $"“{_title}”")</span>
+                will be deleted along with its embeddings, so it will no longer be used as memory.
+                This can't be undone.
+            </p>
+            @if (_error is not null)
+            {
+                <LumexAlert Color="@ThemeColor.Danger" Title="Couldn't delete">@_error</LumexAlert>
+            }
+        </LumexModalBody>
+        <LumexModalFooter>
+            <LumexButton Variant="@Variant.Light"
+                         IsDisabled="@_deleting"
+                         OnClick="@(() => OnOpenChanged(false))">
+                Cancel
+            </LumexButton>
+            <LumexButton Color="@ThemeColor.Danger"
+                         IsDisabled="@_deleting"
+                         OnClick="ConfirmAsync">
+                @if (_deleting)
+                {
+                    <LumexSpinner Size="@Size.Small" />
+                }
+                Delete
+            </LumexButton>
+        </LumexModalFooter>
+    </LumexModalContent>
+</LumexModal>
+
+@code {
+    /// <summary>Invoked with the conversation id once it has been deleted (or found to be already gone).</summary>
+    [Parameter] public EventCallback<string> OnDeleted { get; set; }
+
+    private bool _open;
+    private bool _deleting;
+    private string? _conversationId;
+    private string? _title;
+    private string? _error;
+
+    /// <summary>Asks the user to confirm deleting <paramref name="conversationId"/>.</summary>
+    public void Show(string conversationId, string? title)
+    {
+        _conversationId = conversationId;
+        _title = title;
+        _error = null;
+        _deleting = false;
+        _open = true;
+        StateHasChanged();
+    }
+
+    private void OnOpenChanged(bool open)
+    {
+        // Don't let the dialog be dismissed mid-request; the outcome would be lost.
+        if (!open && _deleting) return;
+        _open = open;
+    }
+
+    private async Task ConfirmAsync()
+    {
+        if (_conversationId is not { } id) return;
+
+        _deleting = true;
+        _error = null;
+        try
+        {
+            // False means it no longer exists. Either way it's gone, so the caller should drop it.
+            await ConversationService.DeleteConversationAsync(id);
+            _deleting = false;
+            _open = false;
+            await OnDeleted.InvokeAsync(id);
+        }
+        catch (Exception ex)
+        {
+            _error = ex.Message;
+        }
+        finally
+        {
+            _deleting = false;
+        }
+    }
+}

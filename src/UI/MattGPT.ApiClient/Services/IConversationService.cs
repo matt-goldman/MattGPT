@@ -37,6 +37,12 @@ public interface IConversationService
     /// <summary>Returns a paginated list of standalone (non-project) imported conversations.</summary>
     Task<StandaloneConversationsResponse?> GetStandaloneConversationsAsync(int page, int pageSize, CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// Deletes an imported conversation, or a chat session (by its session id), together with its
+    /// embeddings. Returns false if it doesn't exist or belongs to another user.
+    /// </summary>
+    Task<bool> DeleteConversationAsync(string conversationId, CancellationToken cancellationToken = default);
+
     /// <summary>Sets a user-friendly display name for a project.</summary>
     Task RenameProjectAsync(string templateId, string name, CancellationToken cancellationToken = default);
 

@@ -434,6 +434,9 @@ public class EmbeddingService(
                     delay.TotalSeconds);
                 await Task.Delay(delay, timeProvider, ct);
             }
+            // Anything else (a permanent rejection, a context-length error, or retries exhausted)
+            // must propagate: the caller falls back to per-chunk requests or marks the conversation
+            // EmbeddingError and logs it. Catching it here would spin this loop forever.
         }
     }
 
@@ -577,10 +580,11 @@ public class EmbeddingService(
         logger.LogWarning(
             ex,
             "Failed to embed conversation {Id} ({Title}); marking as EmbeddingError. "
-            + "HTTP status: {Status}; server error: {ServerError}; "
+            + "Cause: {Cause}; HTTP status: {Status}; server error: {ServerError}; "
             + "provider: {Provider}; endpoint: {Endpoint}; model: {Model}; input chars: {TextLength}.",
             conversation.ConversationId,
             conversation.Title,
+            ex.GetBaseException().Message,
             status == 0 ? "(none)" : status,
             serverError ?? "(none)",
             generatorMetadata?.ProviderName ?? "(unknown)",

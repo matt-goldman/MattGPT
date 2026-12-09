@@ -401,6 +401,18 @@ public static class ConversationsEndpoints
         })
         .WithName("GetConversation");
 
+        // Delete an imported conversation, or a chat session and its memory projection, together with
+        // every vector stored for it. Used by both the chat sidebar and the diagnostics view.
+        app.MapDelete("/conversations/{conversationId}", async (
+            string conversationId, ConversationDeletionService deletion, CancellationToken ct) =>
+        {
+            var result = await deletion.DeleteAsync(conversationId, ct);
+            return result == ConversationDeletionResult.Deleted
+                ? Results.NoContent()
+                : Results.NotFound(new { message = $"Conversation '{conversationId}' not found." });
+        })
+        .WithName("DeleteConversation");
+
         // Get all project groups (conversations grouped by ConversationTemplateId for snorlax gizmo type).
         // Merges user-assigned project names when available.
         app.MapGet("/conversations/projects", async (IConversationRepository repository, IProjectNameRepository projectNames, ICurrentUserService currentUser) =>

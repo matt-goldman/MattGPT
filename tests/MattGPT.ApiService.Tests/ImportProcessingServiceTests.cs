@@ -174,6 +174,9 @@ internal sealed class FakeConversationRepository : IConversationRepository{
         return Task.FromResult(items);
     }
 
+    public Task<bool> DeleteAsync(string conversationId, CancellationToken ct = default)
+        => Task.FromResult(_conversations.RemoveAll(c => c.ConversationId == conversationId) > 0);
+
     public Task<StoredConversation?> GetByIdAsync(string conversationId, CancellationToken ct = default)
     {
         var item = _conversations.FirstOrDefault(c => c.ConversationId == conversationId);

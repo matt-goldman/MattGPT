@@ -313,6 +313,14 @@ public class ConversationRepository : IConversationRepository
     }
 
     /// <inheritdoc/>
+    public async Task<bool> DeleteAsync(string conversationId, CancellationToken ct = default)
+    {
+        var filter = Builders<StoredConversation>.Filter.Eq(x => x.ConversationId, conversationId);
+        var result = await _collection.DeleteOneAsync(filter, ct);
+        return result.DeletedCount > 0;
+    }
+
+    /// <inheritdoc/>
     public async Task<StoredConversation?> GetByIdAsync(string conversationId, CancellationToken ct = default)
     {
         var filter = Builders<StoredConversation>.Filter.Eq(x => x.ConversationId, conversationId);
