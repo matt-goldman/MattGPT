@@ -54,6 +54,13 @@ public class SearchMemoriesTool(
     public string? ExcludeConversationId { get; set; }
 
     /// <summary>
+    /// The user's current question, set at the start of each chat turn. Forwarded to retrieval so the
+    /// turn's benchmark rows carry the question's hash even when the model rewrites it into a search
+    /// query. Null outside a turn.
+    /// </summary>
+    public string? CurrentQuestion { get; set; }
+
+    /// <summary>
     /// Creates an <see cref="AIFunction"/> wrapping <see cref="SearchMemoriesAsync"/>
     /// that can be passed to <see cref="ChatOptions.Tools"/>.
     /// </summary>
@@ -120,7 +127,7 @@ public class SearchMemoriesTool(
         {
             // Semantic retrieval, using MinScore (the same threshold as WithPrompt mode).
             var (relevant, conversationLookup, matchingChunks) = await retriever.RetrieveAsync(
-                query, limit, _options.MinScore, ExcludeConversationId, cancellationToken);
+                query, limit, _options.MinScore, ExcludeConversationId, question: CurrentQuestion, ct: cancellationToken);
 
             if (relevant.Count == 0)
             {

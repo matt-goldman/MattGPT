@@ -161,7 +161,7 @@ You MUST respond with a single JSON object and nothing else — no markdown fenc
         logger.LogInformation("RAG ChatAsync called. Query: {Query}, Mode: {Mode}, DiagnosticMode: {Diagnostic}",
             query, _options.Mode, _options.DiagnosticMode);
 
-        PrepareTools(session);
+        PrepareTools(session, query);
 
         // 1. Automatic retrieval (full, light, or none depending on mode).
         var (memories, autoRetrievalRan) = await AutoRetrieveAsync(query, session, ct);
@@ -189,6 +189,8 @@ You MUST respond with a single JSON object and nothing else — no markdown fenc
         var rawText = response.Text;
 
         logger.LogDebug("LLM response length: {ResponseLength} chars.", rawText.Length);
+
+        LogBenchmarkChat(query, response.Usage?.InputTokenCount);
 
         // 5. In diagnostic mode, parse the JSON response and log the reasoning.
         var answerText = _options.DiagnosticMode
@@ -225,7 +227,7 @@ You MUST respond with a single JSON object and nothing else — no markdown fenc
         logger.LogInformation("RAG ChatStreamAsync called. Query: {Query}, Mode: {Mode}, DiagnosticMode: {Diagnostic}",
             query, _options.Mode, _options.DiagnosticMode);
 
-        PrepareTools(session);
+        PrepareTools(session, query);
 
         // 1. Automatic retrieval (full, light, or none depending on mode).
         var (memories, autoRetrievalRan) = await AutoRetrieveAsync(query, session, ct);
@@ -339,6 +341,11 @@ You MUST respond with a single JSON object and nothing else — no markdown fenc
                 hasAnswer = stats.TextChars > 0;
             }
 
+            // One benchmark row per streamed turn, whether or not it produced answer text: the question
+            // hash ties it to the turn's retrieval rows, and the token count is whatever the provider
+            // reported mid-stream (null when it reported none).
+            LogBenchmarkChat(query, stats.PromptTokens);
+
             if (!hasAnswer)
             {
                 // The stream ended normally but with no answer text. Most often a reasoning model
@@ -415,6 +422,12 @@ You MUST respond with a single JSON object and nothing else — no markdown fenc
         public ChatFinishReason? FinishReason { get; private set; }
         public SortedSet<string> ContentTypes { get; } = [];
 
+        /// <summary>
+        /// The prompt's token count, as reported by the provider mid-stream: updates carry usage as a
+        /// <see cref="UsageContent"/> rather than on a property, and not every provider reports it.
+        /// </summary>
+        public long? PromptTokens { get; private set; }
+
         public void Observe(ChatResponseUpdate update)
         {
             Updates++;
@@ -426,6 +439,8 @@ You MUST respond with a single JSON object and nothing else — no markdown fenc
                 ContentTypes.Add(content.GetType().Name);
                 if (content is TextReasoningContent reasoning)
                     ReasoningChars += reasoning.Text?.Length ?? 0;
+                if (content is UsageContent { Details.InputTokenCount: { } inputTokens })
+                    PromptTokens = inputTokens;
             }
         }
     }
@@ -453,7 +468,7 @@ You MUST respond with a single JSON object and nothing else — no markdown fenc
             _options.Mode, topK, EffectiveMinScore);
 
         var memories = await retriever.RetrieveAsync(
-            query, topK, EffectiveMinScore, CurrentSessionConversationId(session), ct);
+            query, topK, EffectiveMinScore, CurrentSessionConversationId(session), question: query, ct: ct);
         return (memories, true);
     }
 
@@ -488,10 +503,11 @@ You MUST respond with a single JSON object and nothing else — no markdown fenc
 
     /// <summary>
     /// Readies the tools for a turn: clears the sources they have accumulated, so a turn reports only
-    /// what was retrieved during that turn, and tells them which session is current so it is excluded
-    /// from their results.
+    /// what was retrieved during that turn, tells them which session is current so it is excluded
+    /// from their results, and tells the search tool the user's question so its retrieval rows can be
+    /// correlated with the turn even when the model rewrites the question into a search query.
     /// </summary>
-    private void PrepareTools(ChatSession? session)
+    private void PrepareTools(ChatSession? session, string query)
     {
         var exclude = CurrentSessionConversationId(session);
 
@@ -499,6 +515,7 @@ You MUST respond with a single JSON object and nothing else — no markdown fenc
         {
             searchMemoriesTool.ResetSources();
             searchMemoriesTool.ExcludeConversationId = exclude;
+            searchMemoriesTool.CurrentQuestion = query;
         }
 
         if (keywordSearchMemoriesTool is not null)
@@ -513,6 +530,20 @@ You MUST respond with a single JSON object and nothing else — no markdown fenc
     /// (ADR-013). Excluded from retrieval, so a resumed session never retrieves itself.
     /// </summary>
     private static string? CurrentSessionConversationId(ChatSession? session) => session?.SessionId.ToString();
+
+    /// <summary>
+    /// Logs the benchmark chat row for this turn, when a run label is configured
+    /// (<see cref="RagOptions.BenchmarkRunLabel"/>): the same question hash the turn's retrieval rows
+    /// carry, so a retrieval and its chat can be joined, and the prompt's token count as the model
+    /// reported it. No text is logged.
+    /// </summary>
+    private void LogBenchmarkChat(string query, long? promptTokens)
+    {
+        if (_options.BenchmarkRunLabel is not { } runLabel)
+            return;
+
+        BenchmarkLog.LogChat(logger, runLabel, BenchmarkLog.Hash(query), promptTokens);
+    }
 
     /// <summary>
     /// Merges sources from automatic retrieval with any sources from tool invocations.

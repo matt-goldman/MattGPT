@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using MattGPT.Contracts.Models;
 using MattGPT.Contracts.Services;
 using Microsoft.Extensions.Logging;
@@ -8,17 +9,30 @@ namespace MattGPT.QdrantModule.Services;
 
 /// <summary>
 /// Qdrant-backed implementation of <see cref="IVectorStore"/>.
-/// Ensures the collection is created on first use and stores one point per conversation chunk,
-/// keyed by a deterministic UUID derived from the conversation id and the chunk ordinal.
+/// Stores one point per conversation chunk, keyed by a deterministic UUID derived from the
+/// conversation id and the chunk ordinal, in a collection chosen by the vectors' dimension.
 /// </summary>
 /// <remarks>
+/// <para>
 /// Qdrant returns raw cosine similarity as the score, so values are directly comparable within this
 /// store and not with any other store's scores.
+/// </para>
+/// <para>
+/// A Qdrant collection's vector size is fixed when it is created, so changing to an embedding model
+/// with a different dimension cannot reuse the existing collection. Rather than dropping it (which
+/// would discard every user's vectors on one misconfigured embed), each dimension gets its own
+/// collection: the original <c>conversations</c> collection while its size matches, otherwise
+/// <c>conversations_{dimensions}</c>. Upserts and searches go to the collection for their vectors'
+/// dimension; deletes remove a conversation from every collection, so a re-embed drains the old one.
+/// </para>
 /// </remarks>
 public class QdrantVectorStore(QdrantClient client, ILogger<QdrantVectorStore> logger) : IVectorStore
 {
-    private const string CollectionName = "conversations";
-    private volatile bool _collectionEnsured;
+    /// <summary>The collection used before collections were per dimension, and its naming prefix.</summary>
+    private const string LegacyCollectionName = "conversations";
+
+    /// <summary>Resolved (and, once created, existing) collection names keyed by vector dimension.</summary>
+    private readonly ConcurrentDictionary<ulong, string> _collections = new();
     private readonly SemaphoreSlim _initLock = new(1, 1);
 
     /// <inheritdoc/>
@@ -31,10 +45,11 @@ public class QdrantVectorStore(QdrantClient client, ILogger<QdrantVectorStore> l
             return;
         }
 
-        await EnsureCollectionAsync((ulong)chunks[0].Vector.Length, ct);
+        var collection = await EnsureCollectionAsync((ulong)chunks[0].Vector.Length, ct);
 
-        // Replace, not merge: a conversation re-embedded into fewer chunks (or under another strategy)
-        // must not leave the previous points behind to be matched against.
+        // Replace, not merge: a conversation re-embedded into fewer chunks, under another strategy or
+        // with another model must not leave the previous points behind to be matched against — in this
+        // collection or in the collection of a previous dimension.
         await DeleteAsync(conversation.ConversationId, ct);
 
         var points = chunks.Select(c => new PointStruct
@@ -60,28 +75,45 @@ public class QdrantVectorStore(QdrantClient client, ILogger<QdrantVectorStore> l
             }
         }).ToList();
 
-        await client.UpsertAsync(CollectionName, points, cancellationToken: ct);
+        await client.UpsertAsync(collection, points, cancellationToken: ct);
 
         logger.LogDebug(
-            "Upserted conversation {Id} ({Title}) to Qdrant as {Chunks} chunk(s).",
-            conversation.ConversationId, conversation.Title, points.Count);
+            "Upserted conversation {Id} ({Title}) to Qdrant collection '{Collection}' as {Chunks} chunk(s).",
+            conversation.ConversationId, conversation.Title, collection, points.Count);
     }
 
     /// <inheritdoc/>
     public async Task DeleteAsync(string conversationId, CancellationToken ct = default)
     {
-        if (!await client.CollectionExistsAsync(CollectionName, ct))
-            return;
-
-        await client.DeleteAsync(CollectionName, ConversationFilter(conversationId), cancellationToken: ct);
+        // Every collection, not just the current dimension's: a conversation deleted (or re-embedded)
+        // after a model change still has points in the collection of the old dimension.
+        foreach (var collection in await ListConversationCollectionsAsync(ct))
+            await client.DeleteAsync(collection, ConversationFilter(conversationId), cancellationToken: ct);
     }
 
     /// <inheritdoc/>
     public async Task<IReadOnlyList<VectorSearchResult>> SearchAsync(
         float[] queryVector, int limit = 5, string? userId = null, CancellationToken ct = default)
     {
-        if (!await client.CollectionExistsAsync(CollectionName, ct))
+        var dimensions = (ulong)queryVector.Length;
+        var collection = await FindCollectionAsync(dimensions, ct);
+
+        if (collection is null)
+        {
+            var existing = await ListConversationCollectionsAsync(ct);
+            if (existing.Count > 0)
+            {
+                // Searching a collection of another size would throw; this is the state right after the
+                // embedding model changes, before anything has been re-embedded with it.
+                logger.LogWarning(
+                    "No Qdrant collection holds {Dims}-dimension vectors, the size the current embedding model "
+                    + "produces; existing collection(s): {Collections}. The embedding model has probably changed: "
+                    + "re-embed (POST /conversations/reembed) to make conversations searchable with it.",
+                    dimensions, string.Join(", ", existing));
+            }
+
             return [];
+        }
 
         Filter? filter = userId is not null
             ? new Filter
@@ -98,7 +130,7 @@ public class QdrantVectorStore(QdrantClient client, ILogger<QdrantVectorStore> l
             : null;
 
         var results = await client.SearchAsync(
-            CollectionName,
+            collection,
             queryVector,
             filter: filter,
             limit: (ulong)limit,
@@ -162,45 +194,101 @@ public class QdrantVectorStore(QdrantClient client, ILogger<QdrantVectorStore> l
     }
 
     /// <inheritdoc/>
+    /// <remarks>
+    /// Summed across every dimension's collection, so it counts stored chunk vectors whichever model
+    /// built them; points of an old dimension disappear as their conversations are re-embedded.
+    /// </remarks>
     public async Task<ulong?> GetPointCountAsync(CancellationToken ct = default)
     {
-        if (!await client.CollectionExistsAsync(CollectionName, ct))
+        var collections = await ListConversationCollectionsAsync(ct);
+        if (collections.Count == 0)
             return null;
 
-        var info = await client.GetCollectionInfoAsync(CollectionName, ct);
-        return info.PointsCount;
+        ulong total = 0;
+        foreach (var collection in collections)
+            total += (await client.GetCollectionInfoAsync(collection, ct)).PointsCount;
+
+        return total;
+    }
+
+    /// <summary>The conversation collections that exist, whatever their dimension.</summary>
+    private async Task<IReadOnlyList<string>> ListConversationCollectionsAsync(CancellationToken ct)
+        => [.. (await client.ListCollectionsAsync(ct))
+            .Where(name => name == LegacyCollectionName || name.StartsWith(LegacyCollectionName + "_", StringComparison.Ordinal))];
+
+    /// <summary>The name a collection of <paramref name="dimensions"/> gets when it is created.</summary>
+    private static string CollectionNameFor(ulong dimensions) => $"{LegacyCollectionName}_{dimensions}";
+
+    /// <summary>
+    /// The existing collection holding vectors of <paramref name="dimensions"/>, or null when there is none:
+    /// the legacy collection if its size matches (so stores created before collections were per dimension
+    /// keep working without a re-embed), otherwise the dimension's own collection.
+    /// </summary>
+    private async Task<string?> FindCollectionAsync(ulong dimensions, CancellationToken ct)
+    {
+        if (_collections.TryGetValue(dimensions, out var known))
+            return known;
+
+        if (await client.CollectionExistsAsync(LegacyCollectionName, ct)
+            && await GetVectorSizeAsync(LegacyCollectionName, ct) == dimensions)
+        {
+            return _collections[dimensions] = LegacyCollectionName;
+        }
+
+        var name = CollectionNameFor(dimensions);
+        return await client.CollectionExistsAsync(name, ct)
+            ? _collections[dimensions] = name
+            : null;
     }
 
     /// <summary>
-    /// Ensures the Qdrant collection exists with the correct vector dimensions.
-    /// Called lazily on the first upsert; subsequent calls are no-ops.
+    /// The collection for vectors of <paramref name="dimensions"/>, created if there is none yet.
     /// </summary>
-    private async Task EnsureCollectionAsync(ulong dimensions, CancellationToken ct)
+    private async Task<string> EnsureCollectionAsync(ulong dimensions, CancellationToken ct)
     {
-        if (_collectionEnsured) return;
+        if (_collections.TryGetValue(dimensions, out var known))
+            return known;
 
         await _initLock.WaitAsync(ct);
         try
         {
-            if (_collectionEnsured) return;
+            if (await FindCollectionAsync(dimensions, ct) is { } existing)
+                return existing;
 
-            if (!await client.CollectionExistsAsync(CollectionName, ct))
+            var name = CollectionNameFor(dimensions);
+
+            await client.CreateCollectionAsync(
+                name,
+                new VectorParams { Size = dimensions, Distance = Distance.Cosine },
+                cancellationToken: ct);
+
+            var others = await ListConversationCollectionsAsync(ct);
+            if (others.Any(o => o != name))
             {
-                await client.CreateCollectionAsync(
-                    CollectionName,
-                    new VectorParams { Size = dimensions, Distance = Distance.Cosine },
-                    cancellationToken: ct);
-
+                logger.LogWarning(
+                    "Created Qdrant collection '{Collection}' for {Dims}-dimension vectors alongside existing "
+                    + "collection(s) {Others}: the embedding model has changed dimension. Conversations not yet "
+                    + "re-embedded stay in the old collection and are not found by searches with the new model.",
+                    name, dimensions, string.Join(", ", others.Where(o => o != name)));
+            }
+            else
+            {
                 logger.LogInformation(
-                    "Created Qdrant collection '{Collection}' with {Dims} dimensions.",
-                    CollectionName, dimensions);
+                    "Created Qdrant collection '{Collection}' with {Dims} dimensions.", name, dimensions);
             }
 
-            _collectionEnsured = true;
+            return _collections[dimensions] = name;
         }
         finally
         {
             _initLock.Release();
         }
+    }
+
+    /// <summary>The vector size a collection was created with, or null when it has named or no vectors.</summary>
+    private async Task<ulong?> GetVectorSizeAsync(string collection, CancellationToken ct)
+    {
+        var info = await client.GetCollectionInfoAsync(collection, ct);
+        return info.Config?.Params?.VectorsConfig?.Params?.Size;
     }
 }

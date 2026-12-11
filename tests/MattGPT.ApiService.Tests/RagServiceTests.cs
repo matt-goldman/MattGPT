@@ -1022,6 +1022,136 @@ public class RagServiceTests
 
         Assert.Equal(rawResponse, result.Answer);
     }
+
+    // ── Benchmark logging ──
+
+    private const string BenchmarkQuestion = "  what did we decide about the power brick  ";
+
+    [Fact]
+    public async Task ChatAsync_WithBenchmarkRunLabel_LogsRowWithQuestionHashAndPromptTokens()
+    {
+        var logger = new ListLogger<RagService>();
+        var chatClient = new FakeChatClient(_ =>
+            new ChatResponse(new ChatMessage(ChatRole.Assistant, "Answer."))
+            {
+                Usage = new UsageDetails { InputTokenCount = 1234 },
+            });
+
+        var service = new RagService(
+            TestRetriever.Create(new FakeSearchVectorStore([])),
+            chatClient,
+            Options.Create(new RagOptions { Mode = RagMode.WithPrompt, BenchmarkRunLabel = "run-1" }),
+            Options.Create(new ChatSessionOptions()),
+            logger);
+
+        await service.ChatAsync(BenchmarkQuestion);
+
+        var row = Assert.Single(logger.Infos, m => m.StartsWith("Benchmark chat:"));
+        Assert.Contains("Run=run-1", row);
+        // The same hash the turn's retrieval rows carry, trimmed: the two row types join on it.
+        Assert.Contains($"QuestionHash={BenchmarkLog.Hash("what did we decide about the power brick")}", row);
+        Assert.Contains("PromptTokens=1234", row);
+        Assert.DoesNotContain("power brick", row);
+    }
+
+    [Fact]
+    public async Task ChatStreamAsync_WithBenchmarkRunLabel_LogsRowWithStreamedUsage()
+    {
+        var logger = new ListLogger<RagService>();
+        // Streaming providers deliver usage as a UsageContent among the update's contents, not on a
+        // property; it must be picked up from there.
+        var stream = Updates(
+            new ChatResponseUpdate(ChatRole.Assistant, "Hello"),
+            new ChatResponseUpdate(ChatRole.Assistant, [new UsageContent(new UsageDetails { InputTokenCount = 567 })]));
+
+        var service = new RagService(
+            TestRetriever.Create(new FakeSearchVectorStore([])),
+            new StreamingFakeChatClient(() => stream),
+            Options.Create(new RagOptions { Mode = RagMode.WithPrompt, TopK = 5, MinScore = 0.5f, BenchmarkRunLabel = "run-1" }),
+            Options.Create(new ChatSessionOptions()),
+            logger);
+
+        await CollectAsync(service.ChatStreamAsync(BenchmarkQuestion)).WaitAsync(TimeSpan.FromSeconds(10));
+
+        var row = Assert.Single(logger.Infos, m => m.StartsWith("Benchmark chat:"));
+        Assert.Contains("Run=run-1", row);
+        Assert.Contains($"QuestionHash={BenchmarkLog.Hash("what did we decide about the power brick")}", row);
+        Assert.Contains("PromptTokens=567", row);
+    }
+
+    [Fact]
+    public async Task ChatStreamAsync_ProviderReportsNoUsage_LogsRowWithoutPromptTokens()
+    {
+        var logger = new ListLogger<RagService>();
+        var service = new RagService(
+            TestRetriever.Create(new FakeSearchVectorStore([])),
+            new StreamingFakeChatClient(() => Updates(new ChatResponseUpdate(ChatRole.Assistant, "Hello"))),
+            Options.Create(new RagOptions { Mode = RagMode.WithPrompt, TopK = 5, MinScore = 0.5f, BenchmarkRunLabel = "run-1" }),
+            Options.Create(new ChatSessionOptions()),
+            logger);
+
+        await CollectAsync(service.ChatStreamAsync("query")).WaitAsync(TimeSpan.FromSeconds(10));
+
+        // The row still exists — the question hash ties the turn to its retrieval rows — with no count.
+        var row = Assert.Single(logger.Infos, m => m.StartsWith("Benchmark chat:"));
+        Assert.Contains("QuestionHash=", row);
+        Assert.DoesNotContain("PromptTokens=0", row);
+    }
+
+    [Fact]
+    public async Task ChatAsync_WithoutBenchmarkRunLabel_LogsNoBenchmarkRow()
+    {
+        var logger = new ListLogger<RagService>();
+        var service = new RagService(
+            TestRetriever.Create(new FakeSearchVectorStore([])),
+            new FakeChatClient("Answer."),
+            Options.Create(new RagOptions { Mode = RagMode.WithPrompt }),
+            Options.Create(new ChatSessionOptions()),
+            logger);
+
+        await service.ChatAsync("query");
+
+        Assert.DoesNotContain(logger.Infos, m => m.StartsWith("Benchmark"));
+    }
+
+    [Fact]
+    public async Task ChatAsync_TurnQuestion_IsToldToTheSearchTool()
+    {
+        // The tool's retrieval rows must carry the user's question hash even when the model rewrites
+        // the question into a search query, so the turn hands its question to the tool.
+        var tool = CreateSearchMemoriesTool();
+        var service = CreateService(
+            [], ragOptions: new RagOptions { Mode = RagMode.ToolsOnly }, searchMemoriesTool: tool);
+
+        await service.ChatAsync("what did we decide about the power brick");
+
+        Assert.Equal("what did we decide about the power brick", tool.CurrentQuestion);
+    }
+
+    [Fact]
+    public async Task ChatAsync_AutoRetrieval_LogsRetrievalRowHashingTheUsersQuestion()
+    {
+        // The automatic path searches the user's question itself, so both hashes are the question's.
+        var repo = new FakeConversationRepository();
+        repo.Seed([MakeConversation("c1", "Power Brick", "65W is enough")]);
+        var retrieverLogger = new ListLogger<MemoryRetriever>();
+        var options = new RagOptions { Mode = RagMode.WithPrompt, TopK = 5, MinScore = 0.5f, BenchmarkRunLabel = "run-1" };
+        var service = new RagService(
+            TestRetriever.Create(
+                new FakeSearchVectorStore([new("c1", 0.9f, "Power Brick", null)]), repo,
+                options: options, logger: retrieverLogger),
+            new FakeChatClient("Answer."),
+            Options.Create(options),
+            Options.Create(new ChatSessionOptions()),
+            NullLogger<RagService>.Instance);
+
+        await service.ChatAsync("what did we decide about the power brick");
+
+        var row = Assert.Single(retrieverLogger.Infos, m => m.StartsWith("Benchmark retrieval:"));
+        Assert.Contains($"QuestionHash={BenchmarkLog.Hash("what did we decide about the power brick")}", row);
+        Assert.Contains($"SearchHash={BenchmarkLog.Hash("what did we decide about the power brick")}", row);
+        Assert.DoesNotContain("power brick", row);
+    }
 }
 
 /// <summary>Fake IChatClient whose streaming response comes from a supplied sequence.</summary>

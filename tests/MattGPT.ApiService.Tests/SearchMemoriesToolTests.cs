@@ -199,6 +199,56 @@ public class SearchMemoriesToolTests
         Assert.Contains("Memory search failed", result);
         Assert.Empty(tool.Sources);
     }
+
+    [Fact]
+    public async Task SearchMemoriesAsync_WithCurrentQuestion_RetrievalRowHashesTheUsersQuestion()
+    {
+        // The model rewrites the user's question into a search query; the retrieval row must still
+        // carry the user's question hash, so the turn's rows can be correlated across runs.
+        var repo = new FakeConversationRepository();
+        repo.Seed([MakeConversation("c1", "Python Help", "Helped with decorators")]);
+        var retrieverLogger = new ListLogger<MemoryRetriever>();
+        var options = new RagOptions { BenchmarkRunLabel = "run-1" };
+        var tool = new SearchMemoriesTool(
+            TestRetriever.Create(
+                new FakeSearchVectorStore([new("c1", 0.9f, "Python Help", null)]), repo,
+                options: options, logger: retrieverLogger),
+            Options.Create(options),
+            NullLogger<SearchMemoriesTool>.Instance);
+        tool.CurrentQuestion = "what did we discuss about Python";
+
+        await tool.SearchMemoriesAsync("python decorators");
+
+        var row = Assert.Single(retrieverLogger.Infos, m => m.StartsWith("Benchmark retrieval:"));
+        Assert.Contains($"QuestionHash={BenchmarkLog.Hash("what did we discuss about Python")}", row);
+        Assert.Contains($"SearchHash={BenchmarkLog.Hash("python decorators")}", row);
+        // Neither the user's question nor the model's search query is logged.
+        Assert.DoesNotContain("decorators", row);
+        Assert.DoesNotContain("discussed", row);
+    }
+
+    [Fact]
+    public async Task SearchMemoriesAsync_WithoutCurrentQuestion_RetrievalRowHashesTheSearchQuery()
+    {
+        // Outside a turn — no question was handed to the tool — the search query is the best
+        // identifier available, as before.
+        var repo = new FakeConversationRepository();
+        repo.Seed([MakeConversation("c1", "Python Help", "Helped with decorators")]);
+        var retrieverLogger = new ListLogger<MemoryRetriever>();
+        var options = new RagOptions { BenchmarkRunLabel = "run-1" };
+        var tool = new SearchMemoriesTool(
+            TestRetriever.Create(
+                new FakeSearchVectorStore([new("c1", 0.9f, "Python Help", null)]), repo,
+                options: options, logger: retrieverLogger),
+            Options.Create(options),
+            NullLogger<SearchMemoriesTool>.Instance);
+
+        await tool.SearchMemoriesAsync("python decorators");
+
+        var row = Assert.Single(retrieverLogger.Infos, m => m.StartsWith("Benchmark retrieval:"));
+        Assert.Contains($"QuestionHash={BenchmarkLog.Hash("python decorators")}", row);
+        Assert.Contains($"SearchHash={BenchmarkLog.Hash("python decorators")}", row);
+    }
 }
 
 /// <summary>

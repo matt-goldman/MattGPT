@@ -76,6 +76,9 @@ public class MemoryRetriever(
 {
     private readonly RagOptions _options = options.Value;
 
+    /// <summary>The model queries are embedded with, or null when the provider does not report one.</summary>
+    private readonly string? _queryModelId = embeddingGenerator.GetModelId();
+
     /// <summary>Whether retrieval reranks candidates: enabled in config and a reranker is registered.</summary>
     private bool UseReranking => _options.UseReranking && reranker is not null;
 
@@ -106,9 +109,16 @@ public class MemoryRetriever(
     /// A conversation never to return - the current chat session, so a resumed session does not
     /// retrieve itself.
     /// </param>
+    /// <param name="question">
+    /// The user's question this retrieval serves, when it differs from <paramref name="query"/>: on the
+    /// tool path the model rewrites the question into a search query, and only the question still
+    /// identifies the turn. Used by the benchmark row alone — hashed, never logged as text — and
+    /// defaults to <paramref name="query"/> when not supplied.
+    /// </param>
     /// <param name="ct">Cancellation token.</param>
     public async Task<MemoryRetrievalResult> RetrieveAsync(
-        string query, int limit, float minScore, string? excludeConversationId = null, CancellationToken ct = default)
+        string query, int limit, float minScore, string? excludeConversationId = null,
+        string? question = null, CancellationToken ct = default)
     {
         var useReranking = UseReranking;
 
@@ -124,10 +134,17 @@ public class MemoryRetriever(
         var pooled = PoolByConversation(chunkHits);
 
         if (pooled.Count == 0)
+        {
+            LogBenchmarkRetrieval(query, question, [], []);
             return MemoryRetrievalResult.Empty;
+        }
 
         if (!useReranking)
-            return await FilterAndLoadAsync(pooled, limit, minScore, ct);
+        {
+            var nonReranked = await FilterAndLoadAsync(pooled, limit, minScore, ct);
+            LogBenchmarkRetrieval(query, question, pooled.Select(c => c.ConversationId), nonReranked.Results.Select(r => r.ConversationId));
+            return nonReranked;
+        }
 
         // Load every candidate: the reranker reads the conversation's text, not the vector.
         var conversations = (await repository.GetByIdsAsync(pooled.Select(c => c.ConversationId), ct))
@@ -146,7 +163,9 @@ public class MemoryRetriever(
         {
             logger.LogWarning(ex,
                 "Reranking failed; falling back to vector-search order with MinScore={MinScore:F2}.", minScore);
-            return await FilterAndLoadAsync(pooled, limit, minScore, ct, conversations);
+            var fallback = await FilterAndLoadAsync(pooled, limit, minScore, ct, conversations);
+            LogBenchmarkRetrieval(query, question, pooled.Select(c => c.ConversationId), fallback.Results.Select(r => r.ConversationId));
+            return fallback;
         }
 
         var ranked = reranked
@@ -161,7 +180,31 @@ public class MemoryRetriever(
             + "{Retained} (top score {TopScore:F4}).",
             chunkHits.Count, pooled.Count, retained.Count, retained.Count > 0 ? retained[0].Best.Score : 0f);
 
+        LogBenchmarkRetrieval(query, question, pooled.Select(c => c.ConversationId), ranked.Select(c => c.ConversationId));
+
         return Build(retained, conversations);
+    }
+
+    /// <summary>
+    /// Logs the benchmark retrieval row for this query, when a run label is configured
+    /// (<see cref="RagOptions.BenchmarkRunLabel"/>): the conversation ids the embedding search
+    /// produced, in order, and the ids in the order they ended in after reranking. No text is logged.
+    /// </summary>
+    private void LogBenchmarkRetrieval(
+        string query, string? question, IEnumerable<string> beforeReranking, IEnumerable<string> afterReranking)
+    {
+        if (_options.BenchmarkRunLabel is not { } runLabel)
+            return;
+
+        // The question identifies the turn — the user's message on every path, so rows can be
+        // correlated across runs — while the search hash identifies the exact string that was
+        // embedded. Automatic retrieval searches the question itself; the tool path searches the
+        // model's rewrite of it, and only the question hash still ties those rows to the turn.
+        var questionHash = BenchmarkLog.Hash(question ?? query);
+        var searchHash = BenchmarkLog.Hash(query);
+
+        BenchmarkLog.LogRetrieval(logger, runLabel, questionHash, searchHash,
+            [.. beforeReranking], [.. afterReranking]);
     }
 
     /// <summary>
@@ -345,6 +388,8 @@ public class MemoryRetriever(
     {
         var results = retained.Select(c => c.Best).ToList();
         var loaded = OnlyFor(results, conversations);
+
+        WarnOnEmbeddingModelMismatch(results, loaded);
         var chunks = new Dictionary<string, IReadOnlyList<ConversationChunk>>();
 
         foreach (var candidate in retained)
@@ -358,6 +403,63 @@ public class MemoryRetriever(
         }
 
         return new MemoryRetrievalResult(results, loaded, chunks);
+    }
+
+    /// <summary>
+    /// Logs a warning for each returned conversation whose stored vectors were generated by a different
+    /// embedding model than the query's, and one aggregate warning for those that did not record a model.
+    /// </summary>
+    /// <remarks>
+    /// Vectors from different models are not comparable, so such a hit's score — and its place in the
+    /// ranking — is meaningless; nothing about the vectors themselves says so. Conversations embedded
+    /// before the model was recorded have no <see cref="StoredConversation.EmbeddedModelId"/>; they are
+    /// counted rather than logged one by one, because until the corpus is re-embedded that would be
+    /// every hit of every query. Skipped when the provider does not report the query's model, since
+    /// then there is nothing to compare against.
+    /// </remarks>
+    private void WarnOnEmbeddingModelMismatch(
+        IReadOnlyList<VectorSearchResult> results, IReadOnlyDictionary<string, StoredConversation> loaded)
+    {
+        if (_queryModelId is null)
+        {
+            logger.LogDebug(
+                "The embedding provider does not report its model; stored embedding models were not checked.");
+            return;
+        }
+
+        var total   = 0;
+        var unknown = 0;
+
+        foreach (var hit in results)
+        {
+            if (!loaded.TryGetValue(hit.ConversationId, out var conversation))
+                continue;
+
+            total++;
+
+            if (conversation.EmbeddedModelId is not { } storedModel)
+            {
+                unknown++;
+                continue;
+            }
+
+            if (!string.Equals(storedModel, _queryModelId, StringComparison.OrdinalIgnoreCase))
+            {
+                logger.LogWarning(
+                    "The embeddings model {QueryModel} used in this query does not match the model {StoredModel} "
+                    + "used to generate embeddings for result ID {ResultId}.",
+                    _queryModelId, storedModel, hit.ConversationId);
+            }
+        }
+
+        if (unknown > 0)
+        {
+            logger.LogWarning(
+                "{Unknown} of {Total} results returned did not record their embeddings model, so could not be "
+                + "checked against the model {QueryModel} used in this query. Re-embed (POST /conversations/reembed) "
+                + "to record it.",
+                unknown, total, _queryModelId);
+        }
     }
 
     /// <summary>

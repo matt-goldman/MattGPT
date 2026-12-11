@@ -1,5 +1,18 @@
 # Chat (streaming, sessions)
 
+## 2026-12-11 — Where token usage lives in M.E.AI responses, and the benchmark chat row
+
+**Context:** Adding per-turn benchmark logging (run label + question hash + prompt tokens) to chat.
+**Observation:** `ChatResponseUpdate` has **no** `Usage` property in M.E.AI 11.1.0. Non-streaming usage is
+`ChatResponse.Usage` (`UsageDetails`, `InputTokenCount` = prompt tokens). Streaming usage arrives as a
+`UsageContent` (an `AIContent`) inside `update.Contents` — confirmed in the OpenAI adapter's
+`FromOpenAIStreamingChatCompletionAsync` — and only if the provider reports it at all (OpenAI-compatible
+servers gate it on `stream_options.include_usage`). `RagService.StreamStats.Observe` now picks up
+`UsageContent.Details.InputTokenCount`; `RagService.LogBenchmarkChat` logs the row via
+`Services/BenchmarkLog.cs`, gated on `RagOptions.BenchmarkRunLabel` (empty = no benchmark rows anywhere).
+The streaming row is logged after the stream loop even when the answer is empty; failed streams log none.
+**Tags:** code-path, chat, streaming, telemetry, gotcha
+
 ## 2026-10-06 — Every exit from the stream producer must complete the channel; "empty reply + sources" means a clean, text-less stream
 
 **Context:** Diagnosing an empty assistant reply with sources shown, against llama.cpp via the OpenAI module with `ChatOptions.Reasoning` set.

@@ -128,7 +128,7 @@ internal sealed class FakeConversationRepository : IConversationRepository{
 
     public Task UpdateEmbeddingStateAsync(
         string conversationId, ConversationProcessingStatus status, ChunkingStrategy? strategy, int? chunkCount,
-        CancellationToken ct = default)
+        string? modelId, CancellationToken ct = default)
     {
         StatusUpdates.Add((conversationId, status));
         EmbeddingStateUpdates.Add((conversationId, status, strategy, chunkCount));
@@ -138,6 +138,7 @@ internal sealed class FakeConversationRepository : IConversationRepository{
             conv.ProcessingStatus = status;
             conv.EmbeddedChunkingStrategy = strategy;
             conv.EmbeddedChunkCount = chunkCount;
+            conv.EmbeddedModelId = modelId;
         }
         return Task.CompletedTask;
     }
@@ -162,6 +163,7 @@ internal sealed class FakeConversationRepository : IConversationRepository{
                 : ConversationProcessingStatus.Imported;
             conv.EmbeddedChunkingStrategy = null;
             conv.EmbeddedChunkCount = null;
+            conv.EmbeddedModelId = null;
         }
 
         return Task.FromResult((long)embedded.Count);

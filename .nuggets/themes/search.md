@@ -1,5 +1,25 @@
 # Search
 
+## 2026-12-11 — Benchmark retrieval rows: where they are logged, what gates them, and the question-vs-search hash
+
+**Context:** Adding per-retrieval benchmark logging for embedding/reranker comparisons (051 Phase 0/3 evidence).
+**Observation:** `MemoryRetriever.LogBenchmarkRetrieval` logs one row per `RetrieveAsync` exit — empty hits,
+non-reranked, reranked, and reranker-fallback — via `Services/BenchmarkLog.cs`: run label
+(`RagOptions.BenchmarkRunLabel`, config `RAG:BenchmarkRunLabel`; **empty label = no benchmark rows at all**,
+the gate for both retrieval and chat rows), SHA-256 lowercase-hex hashes of the trimmed question and search
+string, and the candidate conversation ids before/after reranking (pooled order vs the reranker's output
+order). No text is logged. The two hashes differ by design: `QuestionHash` identifies the *user's question*
+(the turn's stable identity across runs), `SearchHash` the exact embedded string. `RetrieveAsync` takes an
+optional `question` for this: `RagService` passes its own query (auto path — same text); `SearchMemoriesTool`
+passes the turn's user question via its `CurrentQuestion` property (set by `RagService.PrepareTools`), since
+the tool path searches the model's rewrite. Null `question` falls back to hashing the search string.
+`BenchmarkLog.Hash` is pinned by a known-answer test — changing the algorithm orphans every earlier row.
+**Pointer:** `src/API/MattGPT.ApiService/Services/MemoryRetriever.cs` (`LogBenchmarkRetrieval`,
+`RetrieveAsync`'s `question` parameter), `Services/BenchmarkLog.cs`, `Services/SearchMemoriesTool.cs`
+(`CurrentQuestion`), `Services/RagService.cs` (`PrepareTools`), `src/Common/Contracts/RagOptions.cs`
+(`BenchmarkRunLabel`)
+**Tags:** code-path, search, rag, benchmark, telemetry
+
 ## 2026-08-29 — Keyword search semantics differ between the two repository backends
 
 **Context:** Adding `IConversationRepository.SearchTextAsync` (keyword search) alongside the
@@ -126,3 +146,39 @@ would leave the session projections on the old strategy — a mixed corpus by co
 `diagnostics`), `IConversationRepository.ResetEmbeddingStateAsync`,
 `IChatSessionRepository.ResetEmbeddingStateAsync`
 **Tags:** gotcha, search, rag, chunking, operations
+
+## 2026-12-10 — Embedding-model provenance: where it is recorded and checked, and what it misses
+
+**Context:** Logging a warning when the query's embedding model differs from the stored vectors' model.
+**Observation:** The model is recorded per *conversation* (`StoredConversation.EmbeddedModelId`), next to
+the chunking strategy in the same `UpdateEmbeddingStateAsync` write — not in the vector-store payload,
+which would have meant changing five stores and still having no value on existing points. Both sides
+read the model from the generator's `EmbeddingGeneratorMetadata.DefaultModelId` (`GetModelId()`), not
+from `LLM:EmbeddingModelId`: with an Aspire Ollama connection the model comes from the connection string,
+and the config fallback is the *chat* model. The check runs in `MemoryRetriever.Build`, so it covers every
+retrieval path (reranked, non-reranked, reranker fallback) but only conversations that were retained and
+loaded. Null stored model (embedded before this existed) is aggregated into one warning; a provider that
+reports no model skips the check entirely. Not covered: `GET /search` (`SearchEndpoints.SemanticSearchAsync`)
+calls the vector store directly and never loads conversations, so it does not warn.
+`ConversationChunkerTests.Exchange_GroupsAUserTurnWithTheTurnsThatFollowIt` was already failing before this change.
+**Pointer:** `src/API/MattGPT.ApiService/Services/MemoryRetriever.cs` (`WarnOnEmbeddingModelMismatch`),
+`Extensions/EmbeddingGeneratorExtensions.cs`, `Services/EmbeddingService.cs`
+**Tags:** search, rag, provenance, gotcha
+
+## 2026-12-10 — Qdrant keeps one collection per vector dimension (changing embedding model)
+
+**Context:** Re-embedding with a model of a different dimension failed: a Qdrant collection's vector size
+is fixed at creation, and the store only ever created `conversations` once.
+**Observation:** `QdrantVectorStore` now resolves the collection from the vector length: the legacy
+`conversations` collection while its size matches (so existing installs need no re-embed), otherwise
+`conversations_{dims}`. Upsert/search target that collection; `DeleteAsync` and `GetPointCountAsync` span
+every `conversations*` collection, which is what drains the old collection as a re-embed runs.
+Ruled out: dropping and recreating the collection on a mismatch — one embed with a wrong model would
+discard every user's vectors. Searching with a dimension that has no collection returns `[]` with a
+warning instead of throwing. Two models with the *same* dimension still share a collection; the
+`EmbeddedModelId` mismatch warning (nugget above) is what catches that. Old empty collections are not
+dropped automatically. Postgres deliberately differs: it throws on a dimension mismatch
+(`PostgresVectorStore.EnsureSchemaAsync`); Weaviate/Azure/Pinecone were not checked for this.
+**Pointer:** `src/Infrastructure/QdrantModule/Services/QdrantService.cs` (`FindCollectionAsync`,
+`EnsureCollectionAsync`)
+**Tags:** search, qdrant, gotcha, operations

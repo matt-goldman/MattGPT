@@ -244,13 +244,15 @@ public class ConversationRepository : IConversationRepository
         ConversationProcessingStatus status,
         ChunkingStrategy? strategy,
         int? chunkCount,
+        string? modelId,
         CancellationToken ct = default)
     {
         var filter = Builders<StoredConversation>.Filter.Eq(x => x.ConversationId, conversationId);
         var update = Builders<StoredConversation>.Update
             .Set(x => x.ProcessingStatus, status)
             .Set(x => x.EmbeddedChunkingStrategy, strategy)
-            .Set(x => x.EmbeddedChunkCount, chunkCount);
+            .Set(x => x.EmbeddedChunkCount, chunkCount)
+            .Set(x => x.EmbeddedModelId, modelId);
         await _collection.UpdateOneAsync(filter, update, cancellationToken: ct);
     }
 
@@ -298,7 +300,8 @@ public class ConversationRepository : IConversationRepository
             Builders<StoredConversation>.Update
                 .Set(x => x.ProcessingStatus, ConversationProcessingStatus.Summarised)
                 .Set(x => x.EmbeddedChunkingStrategy, null)
-                .Set(x => x.EmbeddedChunkCount, null),
+                .Set(x => x.EmbeddedChunkCount, null)
+                .Set(x => x.EmbeddedModelId, null),
             cancellationToken: ct);
 
         var withoutDigest = await _collection.UpdateManyAsync(
@@ -306,7 +309,8 @@ public class ConversationRepository : IConversationRepository
             Builders<StoredConversation>.Update
                 .Set(x => x.ProcessingStatus, ConversationProcessingStatus.Imported)
                 .Set(x => x.EmbeddedChunkingStrategy, null)
-                .Set(x => x.EmbeddedChunkCount, null),
+                .Set(x => x.EmbeddedChunkCount, null)
+                .Set(x => x.EmbeddedModelId, null),
             cancellationToken: ct);
 
         return withDigest.ModifiedCount + withoutDigest.ModifiedCount;

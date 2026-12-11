@@ -1,5 +1,16 @@
 # Cross-cutting
 
+## 2026-12-11 — `dotnet test MattGPT.slnx` cannot build: MattGPT.Mobile needs workloads that aren't installed
+
+**Context:** Running the test suite after a change in the API service.
+**Observation:** The solution includes `src/UI/MattGPT.Mobile` (net11.0-android), and the build dies with
+NETSDK1147 (missing `wasm-tools`/android workloads) before any test runs. AGENTS.md forbids the obsolete
+Aspire workload, and nothing says the android ones are required either, so don't install anything to make
+it pass — run the test project directly instead: `dotnet test tests/MattGPT.ApiService.Tests`. It is the
+only test project. Also: `ConversationChunkerTests.Exchange_GroupsAUserTurnWithTheTurnsThatFollowIt` fails
+on its own (pre-existing, seen 2026-12-10); everything else passes.
+**Tags:** testing, tooling, gotcha
+
 ## 2026-10-06 — Repo SQL/BSON can be checked against real backends with podman, no Aspire needed
 
 **Context:** Verifying new Postgres/Mongo repository methods for 049/050. Docker isn't running on the dev box, but `podman` is.

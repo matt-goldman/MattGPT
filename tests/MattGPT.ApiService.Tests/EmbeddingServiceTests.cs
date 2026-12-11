@@ -13,10 +13,12 @@ namespace MattGPT.ApiService.Tests;
 /// <summary>
 /// Fake IEmbeddingGenerator that returns a fixed embedding vector or throws on demand.
 /// </summary>
-internal sealed class FakeEmbeddingGenerator(Func<IEnumerable<string>, IList<Embedding<float>>> handler) : IEmbeddingGenerator<string, Embedding<float>>
+internal sealed class FakeEmbeddingGenerator(
+    Func<IEnumerable<string>, IList<Embedding<float>>> handler,
+    string? modelId = null) : IEmbeddingGenerator<string, Embedding<float>>
 {
-    public FakeEmbeddingGenerator(float[] vector)
-        : this(_ => [new Embedding<float>(vector)]) { }
+    public FakeEmbeddingGenerator(float[] vector, string? modelId = null)
+        : this(_ => [new Embedding<float>(vector)], modelId) { }
 
     public Task<GeneratedEmbeddings<Embedding<float>>> GenerateAsync(
         IEnumerable<string> values,
@@ -24,7 +26,11 @@ internal sealed class FakeEmbeddingGenerator(Func<IEnumerable<string>, IList<Emb
         CancellationToken cancellationToken = default)
         => Task.FromResult(new GeneratedEmbeddings<Embedding<float>>(handler(values)));
 
-    public object? GetService(Type serviceType, object? key = null) => null;
+    /// <summary>Reports <c>modelId</c> as the model, like a real provider; reports nothing when it is null.</summary>
+    public object? GetService(Type serviceType, object? key = null)
+        => modelId is not null && serviceType == typeof(EmbeddingGeneratorMetadata)
+            ? new EmbeddingGeneratorMetadata("fake", defaultModelId: modelId)
+            : null;
 
     public void Dispose() { }
 }
@@ -1172,6 +1178,23 @@ public class EmbeddingServiceTests
         Assert.Equal(ConversationProcessingStatus.Embedded, update.Status);
         Assert.Equal(ChunkingStrategy.Message, update.Strategy);
         Assert.Equal(4, update.ChunkCount);
+    }
+
+    [Fact]
+    public async Task EmbedAsync_RecordsTheEmbeddingModelOnTheConversation()
+    {
+        var repository = new FakeConversationRepository();
+        repository.Seed([MakeConversation("c1", messageCount: 4)]);
+
+        var service = new EmbeddingService(repository, new FakeEmbeddingGenerator(TestVector, "embed-model-a"),
+            new FakeVectorStore(), TestChunker.For(StandardRagOptions), ZeroDelayTimeProvider.Instance,
+            StandardRagOptions, NullLogger<EmbeddingService>.Instance);
+
+        await service.EmbedAsync();
+
+        // Retrieval compares this against the query's model to detect incomparable vectors.
+        var stored = Assert.Single(await repository.GetByIdsAsync(["c1"]));
+        Assert.Equal("embed-model-a", stored.EmbeddedModelId);
     }
 
     [Fact]

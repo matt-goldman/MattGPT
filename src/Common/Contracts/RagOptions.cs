@@ -181,4 +181,17 @@ public class RagOptions
     /// conversation with two nearby matches contributes each message once.
     /// </remarks>
     public int NeighbourWindow { get; set; } = 1;
+
+    /// <summary>
+    /// A short name for the setup being benchmarked — typically the reranker's or embedding model's
+    /// name — logged with every retrieval and chat benchmark row so runs can be told apart. Set it
+    /// per benchmark run (e.g. <c>"cohere-rerank-v3"</c>); when empty — the default — no benchmark
+    /// rows are logged at all.
+    /// </summary>
+    /// <remarks>
+    /// The rows identify a question by a hash of its text, never the text itself, so this is safe to
+    /// leave on for a deployment whose logs are shared; see
+    /// <c>MattGPT.ApiService.Services.BenchmarkLog</c>.
+    /// </remarks>
+    public string? BenchmarkRunLabel { get; set; }
 }

@@ -72,8 +72,8 @@ public interface IConversationRepository
 
     /// <summary>
     /// Record the outcome of embedding a conversation: its processing status, the chunking strategy its
-    /// vectors were built under, and how many chunks it was split into. The vectors themselves live only
-    /// in the <see cref="IVectorStore"/>.
+    /// vectors were built under, how many chunks it was split into, and the embedding model that generated
+    /// them. The vectors themselves live only in the <see cref="IVectorStore"/>.
     /// </summary>
     /// <remarks>
     /// Written as one update so a conversation is never marked
@@ -85,6 +85,7 @@ public interface IConversationRepository
         ConversationProcessingStatus status,
         ChunkingStrategy? strategy,
         int? chunkCount,
+        string? modelId,
         CancellationToken ct = default);
 
     /// <summary>

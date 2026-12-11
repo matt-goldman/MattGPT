@@ -48,6 +48,13 @@ public class EmbeddingService(
     private readonly EmbeddingGeneratorMetadata? generatorMetadata =
         embeddingGenerator.GetService(typeof(EmbeddingGeneratorMetadata)) as EmbeddingGeneratorMetadata;
 
+    /// <summary>
+    /// The embedding model recorded on each conversation as its vectors' provenance
+    /// (<see cref="StoredConversation.EmbeddedModelId"/>), so retrieval can detect vectors that are not
+    /// comparable with the query's. Null when the provider does not report a model.
+    /// </summary>
+    private readonly string? modelId = embeddingGenerator.GetModelId();
+
     /// <summary>Number of conversations to load per batch from MongoDB.</summary>
     private const int BatchSize = 50;
 
@@ -209,6 +216,7 @@ public class EmbeddingService(
                 ConversationProcessingStatus.Embedded,
                 chunker.Strategy,
                 chunkCount: 0,
+                modelId,
                 ct);
             return EmbedOutcome.Skipped;
         }
@@ -241,12 +249,13 @@ public class EmbeddingService(
                 ConversationProcessingStatus.Embedded,
                 chunker.Strategy,
                 vectors.Count,
+                modelId,
                 ct);
 
             logger.LogDebug(
-                "Embedded conversation {Id} ({Title}) as {Chunks} {Strategy} chunk(s), "
+                "Embedded conversation {Id} ({Title}) as {Chunks} {Strategy} chunk(s) with model {Model}, "
                 + "dimensions: {Dims}, text length: {TextLen}.",
-                conversation.ConversationId, conversation.Title, vectors.Count, chunker.Strategy,
+                conversation.ConversationId, conversation.Title, vectors.Count, chunker.Strategy, modelId ?? "(unknown)",
                 vectors.Count > 0 ? vectors[0].Vector.Length : 0, totalChars);
 
             return EmbedOutcome.Success;

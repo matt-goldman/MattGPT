@@ -431,6 +431,18 @@ public class StoredConversation
     public int? EmbeddedChunkCount { get; set; }
 
     /// <summary>
+    /// The embedding model this conversation's stored vectors were generated with, or <c>null</c> when it
+    /// has never been embedded, was embedded before the model was recorded, or the provider did not
+    /// report a model.
+    /// </summary>
+    /// <remarks>
+    /// Vectors from different embedding models are not comparable, and nothing about a vector says which
+    /// model produced it. Retrieval compares this against the model that embedded the query and logs a
+    /// warning on a mismatch (see <c>MemoryRetriever</c>).
+    /// </remarks>
+    public string? EmbeddedModelId { get; set; }
+
+    /// <summary>
     /// The Identity user ID of the owner, or <c>null</c> for data imported/created without authentication.
     /// Used to scope data to individual users when auth is enabled.
     /// </summary>

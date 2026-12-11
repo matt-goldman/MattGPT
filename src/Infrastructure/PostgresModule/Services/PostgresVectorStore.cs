@@ -23,59 +23,68 @@ public class PostgresVectorStore(NpgsqlDataSource dataSource, ILogger<PostgresVe
     public async Task UpsertAsync(
         StoredConversation conversation, IReadOnlyList<ChunkVector> chunks, CancellationToken ct = default)
     {
-        if (chunks.Count == 0)
+        try
         {
+            if (chunks.Count == 0)
+            {
+                await DeleteAsync(conversation.ConversationId, ct);
+                return;
+            }
+
+            await EnsureSchemaAsync(chunks[0].Vector.Length, ct);
+
+            // Replace, not merge: a conversation re-embedded into fewer chunks (or under another strategy)
+            // must not leave the previous rows behind to be matched against.
             await DeleteAsync(conversation.ConversationId, ct);
-            return;
+
+            foreach (var chunk in chunks)
+            {
+                await using var cmd = dataSource.CreateCommand(
+                    $$"""
+                    INSERT INTO {{TableName}}
+                        (conversation_id, chunk_ordinal, title, summary, create_time, update_time, user_id,
+                         chunk_count, chunk_start_message, chunk_end_message, chunk_strategy, embedding)
+                    VALUES
+                        ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::vector)
+                    ON CONFLICT (conversation_id, chunk_ordinal) DO UPDATE SET
+                        title               = EXCLUDED.title,
+                        summary             = EXCLUDED.summary,
+                        create_time         = EXCLUDED.create_time,
+                        update_time         = EXCLUDED.update_time,
+                        user_id             = EXCLUDED.user_id,
+                        chunk_count         = EXCLUDED.chunk_count,
+                        chunk_start_message = EXCLUDED.chunk_start_message,
+                        chunk_end_message   = EXCLUDED.chunk_end_message,
+                        chunk_strategy      = EXCLUDED.chunk_strategy,
+                        embedding           = EXCLUDED.embedding
+                    """);
+
+                cmd.Parameters.AddWithValue(conversation.ConversationId);
+                cmd.Parameters.AddWithValue(chunk.Chunk.Ordinal);
+                cmd.Parameters.AddWithValue((object?)conversation.Title ?? DBNull.Value);
+                cmd.Parameters.AddWithValue((object?)conversation.Summary ?? DBNull.Value);
+                cmd.Parameters.AddWithValue((object?)conversation.CreateTime ?? DBNull.Value);
+                cmd.Parameters.AddWithValue((object?)conversation.UpdateTime ?? DBNull.Value);
+                cmd.Parameters.AddWithValue((object?)conversation.UserId ?? DBNull.Value);
+                cmd.Parameters.AddWithValue(chunks.Count);
+                cmd.Parameters.AddWithValue(chunk.Chunk.StartMessageIndex);
+                cmd.Parameters.AddWithValue(chunk.Chunk.EndMessageIndex);
+                cmd.Parameters.AddWithValue(chunk.Chunk.Strategy.ToString());
+                cmd.Parameters.AddWithValue(FormatVector(chunk.Vector));
+
+                await cmd.ExecuteNonQueryAsync(ct);
+            }
+
+            logger.LogDebug(
+                "Upserted conversation {Id} ({Title}) to Postgres vector store as {Chunks} chunk(s).",
+                conversation.ConversationId, conversation.Title, chunks.Count);
         }
-
-        await EnsureSchemaAsync(chunks[0].Vector.Length, ct);
-
-        // Replace, not merge: a conversation re-embedded into fewer chunks (or under another strategy)
-        // must not leave the previous rows behind to be matched against.
-        await DeleteAsync(conversation.ConversationId, ct);
-
-        foreach (var chunk in chunks)
+        catch (Exception e)
         {
-            await using var cmd = dataSource.CreateCommand(
-                $$"""
-                INSERT INTO {{TableName}}
-                    (conversation_id, chunk_ordinal, title, summary, create_time, update_time, user_id,
-                     chunk_count, chunk_start_message, chunk_end_message, chunk_strategy, embedding)
-                VALUES
-                    ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::vector)
-                ON CONFLICT (conversation_id, chunk_ordinal) DO UPDATE SET
-                    title               = EXCLUDED.title,
-                    summary             = EXCLUDED.summary,
-                    create_time         = EXCLUDED.create_time,
-                    update_time         = EXCLUDED.update_time,
-                    user_id             = EXCLUDED.user_id,
-                    chunk_count         = EXCLUDED.chunk_count,
-                    chunk_start_message = EXCLUDED.chunk_start_message,
-                    chunk_end_message   = EXCLUDED.chunk_end_message,
-                    chunk_strategy      = EXCLUDED.chunk_strategy,
-                    embedding           = EXCLUDED.embedding
-                """);
-
-            cmd.Parameters.AddWithValue(conversation.ConversationId);
-            cmd.Parameters.AddWithValue(chunk.Chunk.Ordinal);
-            cmd.Parameters.AddWithValue((object?)conversation.Title ?? DBNull.Value);
-            cmd.Parameters.AddWithValue((object?)conversation.Summary ?? DBNull.Value);
-            cmd.Parameters.AddWithValue((object?)conversation.CreateTime ?? DBNull.Value);
-            cmd.Parameters.AddWithValue((object?)conversation.UpdateTime ?? DBNull.Value);
-            cmd.Parameters.AddWithValue((object?)conversation.UserId ?? DBNull.Value);
-            cmd.Parameters.AddWithValue(chunks.Count);
-            cmd.Parameters.AddWithValue(chunk.Chunk.StartMessageIndex);
-            cmd.Parameters.AddWithValue(chunk.Chunk.EndMessageIndex);
-            cmd.Parameters.AddWithValue(chunk.Chunk.Strategy.ToString());
-            cmd.Parameters.AddWithValue(FormatVector(chunk.Vector));
-
-            await cmd.ExecuteNonQueryAsync(ct);
+            logger.LogError("Failed to upsert vectors for conversation {id} due to {message}", conversation.ConversationId, e.Message);
+            logger.LogError("Error upserting vectors, see exception: {exception}", e);
+            throw;
         }
-
-        logger.LogDebug(
-            "Upserted conversation {Id} ({Title}) to Postgres vector store as {Chunks} chunk(s).",
-            conversation.ConversationId, conversation.Title, chunks.Count);
     }
 
     /// <inheritdoc/>

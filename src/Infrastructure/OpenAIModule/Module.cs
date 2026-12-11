@@ -21,7 +21,7 @@ public static class Module
             var ragOptions = builder.Configuration.GetSection(RagOptions.SectionName).Get<RagOptions>() ?? new RagOptions();
             var embeddingModelId = llmOptions.EmbeddingModelId ?? llmOptions.ModelId;
             var useFunctionInvocation = ragOptions.Mode is RagMode.Auto or RagMode.ToolsOnly;
-        
+
             var uri = llmOptions.Endpoint.EndsWith("/v1") ? llmOptions.Endpoint : $"{llmOptions.Endpoint}/v1";
 
             var openaiClient = new OpenAIClient(
@@ -49,12 +49,13 @@ public static class Module
             var llmOptions = builder.Configuration.GetSection(LlmOptions.SectionName).Get<LlmOptions>() ?? new LlmOptions();
             var embeddingModelId = llmOptions.EmbeddingModelId ?? llmOptions.ModelId;
             var embApiKey = llmOptions.EmbeddingApiKey ?? llmOptions.ApiKey;
-            
+            var embeddingEndpoint = llmOptions.EmbeddingEndpoint ?? llmOptions.Endpoint;
+
             OpenAIClient? embOpenAi;
 
             if (!string.IsNullOrWhiteSpace(llmOptions.Endpoint.Trim()))
             {
-                var uri = llmOptions.Endpoint.EndsWith("/v1") ? llmOptions.Endpoint : $"{llmOptions.Endpoint}/v1";
+                var uri = embeddingEndpoint.EndsWith("/v1") ? embeddingEndpoint : $"{embeddingEndpoint}/v1";
                 embOpenAi = new OpenAIClient(
                     new ApiKeyCredential(embApiKey
                                          ?? throw new InvalidOperationException(

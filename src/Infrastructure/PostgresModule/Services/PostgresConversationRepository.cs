@@ -272,6 +272,7 @@ public class PostgresConversationRepository(NpgsqlDataSource dataSource, ILogger
         ConversationProcessingStatus status,
         ChunkingStrategy? strategy,
         int? chunkCount,
+        string? modelId,
         CancellationToken ct = default)
     {
         await EnsureSchemaAsync(ct);
@@ -284,9 +285,11 @@ public class PostgresConversationRepository(NpgsqlDataSource dataSource, ILogger
             SET processing_status = $2,
                 data = jsonb_set(
                            jsonb_set(
-                               jsonb_set(data, '{processingStatus}', $3::jsonb),
-                               '{embeddedChunkingStrategy}', $4::jsonb),
-                           '{embeddedChunkCount}', $5::jsonb)
+                               jsonb_set(
+                                   jsonb_set(data, '{processingStatus}', $3::jsonb),
+                                   '{embeddedChunkingStrategy}', $4::jsonb),
+                               '{embeddedChunkCount}', $5::jsonb),
+                           '{embeddedModelId}', $6::jsonb)
             WHERE conversation_id = $1
             """);
         cmd.Parameters.AddWithValue(conversationId);
@@ -294,6 +297,7 @@ public class PostgresConversationRepository(NpgsqlDataSource dataSource, ILogger
         cmd.Parameters.AddWithValue(JsonSerializer.Serialize(status.ToString()));
         cmd.Parameters.AddWithValue(JsonSerializer.Serialize(strategy?.ToString()));
         cmd.Parameters.AddWithValue(JsonSerializer.Serialize(chunkCount));
+        cmd.Parameters.AddWithValue(JsonSerializer.Serialize(modelId));
 
         await cmd.ExecuteNonQueryAsync(ct);
     }
@@ -339,12 +343,14 @@ public class PostgresConversationRepository(NpgsqlDataSource dataSource, ILogger
                 data = jsonb_set(
                            jsonb_set(
                                jsonb_set(
-                                   data,
-                                   '{processingStatus}',
-                                   CASE WHEN jsonb_typeof(data->'summary') = 'string'
-                                        THEN '"Summarised"'::jsonb ELSE '"Imported"'::jsonb END),
-                               '{embeddedChunkingStrategy}', 'null'::jsonb),
-                           '{embeddedChunkCount}', 'null'::jsonb)
+                                   jsonb_set(
+                                       data,
+                                       '{processingStatus}',
+                                       CASE WHEN jsonb_typeof(data->'summary') = 'string'
+                                            THEN '"Summarised"'::jsonb ELSE '"Imported"'::jsonb END),
+                                   '{embeddedChunkingStrategy}', 'null'::jsonb),
+                               '{embeddedChunkCount}', 'null'::jsonb),
+                           '{embeddedModelId}', 'null'::jsonb)
             WHERE user_id IS NOT DISTINCT FROM $1
               AND processing_status = 'Embedded'
             """);

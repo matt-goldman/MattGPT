@@ -4,6 +4,7 @@ using MattGPT.Contracts.Models;
 using MattGPT.Contracts.Services;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 
@@ -21,7 +22,8 @@ internal static class TestRetriever
         IConversationRepository? repository = null,
         IEmbeddingGenerator<string, Embedding<float>>? embeddingGenerator = null,
         RagOptions? options = null,
-        IReranker? reranker = null)
+        IReranker? reranker = null,
+        ILogger<MemoryRetriever>? logger = null)
         => new(
             embeddingGenerator ?? new FakeEmbeddingGenerator(TestVector),
             vectorStore,
@@ -29,7 +31,7 @@ internal static class TestRetriever
             new NullCurrentUserService(),
             TestChunker.For(options),
             Options.Create(options ?? new RagOptions()),
-            NullLogger<MemoryRetriever>.Instance,
+            logger ?? NullLogger<MemoryRetriever>.Instance,
             reranker);
 }
 
@@ -524,6 +526,176 @@ public class MemoryRetrieverTests
             LastTopN = topN;
             return Task.FromResult(handler(query, documents, topN));
         }
+    }
+
+    // ── Embedding model provenance ──
+
+    private static StoredConversation MakeConversation(string id, string? embeddedModelId)
+    {
+        var conversation = MakeConversation(id);
+        conversation.EmbeddedModelId = embeddedModelId;
+        return conversation;
+    }
+
+    private static async Task<List<string>> RetrieveAndCaptureWarningsAsync(
+        string? queryModel, params StoredConversation[] conversations)
+    {
+        var repo = new FakeConversationRepository();
+        repo.Seed(conversations);
+
+        var store = new FakeSearchVectorStore(
+            [.. conversations.Select(c => new VectorSearchResult(c.ConversationId, 0.9f, c.Title, null))]);
+
+        var logger = new ListLogger<MemoryRetriever>();
+
+        await TestRetriever.Create(store, repo,
+                embeddingGenerator: new FakeEmbeddingGenerator([0.1f, 0.2f, 0.3f], queryModel),
+                options: new RagOptions { RetainedRelativeScore = 0f },
+                logger: logger)
+            .RetrieveAsync("query", limit: 10, minScore: 0.5f);
+
+        return logger.Warnings;
+    }
+
+    [Fact]
+    public async Task RetrieveAsync_ResultEmbeddedWithADifferentModel_WarnsNamingBothModelsAndTheResult()
+    {
+        var warnings = await RetrieveAndCaptureWarningsAsync(
+            "model-b", MakeConversation("same", "model-b"), MakeConversation("other", "model-a"));
+
+        var warning = Assert.Single(warnings);
+        Assert.Contains("model-b", warning);
+        Assert.Contains("model-a", warning);
+        Assert.Contains("other", warning);
+    }
+
+    [Fact]
+    public async Task RetrieveAsync_ResultsWithoutARecordedModel_AreAggregatedIntoOneWarning()
+    {
+        var warnings = await RetrieveAndCaptureWarningsAsync(
+            "model-b",
+            MakeConversation("known", "model-b"),
+            MakeConversation("legacy1", embeddedModelId: null),
+            MakeConversation("legacy2", embeddedModelId: null));
+
+        var warning = Assert.Single(warnings);
+        Assert.StartsWith("2 of 3 results", warning);
+    }
+
+    [Fact]
+    public async Task RetrieveAsync_AllResultsMatchTheQueryModel_DoesNotWarn()
+    {
+        var warnings = await RetrieveAndCaptureWarningsAsync(
+            "Model-B", MakeConversation("c1", "model-b"), MakeConversation("c2", "model-b"));
+
+        Assert.Empty(warnings);
+    }
+
+    [Fact]
+    public async Task RetrieveAsync_ProviderDoesNotReportItsModel_SkipsTheCheck()
+    {
+        // Nothing to compare against, and warning on every legacy hit of every query would be noise.
+        var warnings = await RetrieveAndCaptureWarningsAsync(
+            queryModel: null, MakeConversation("c1", "model-a"), MakeConversation("c2", embeddedModelId: null));
+
+        Assert.Empty(warnings);
+    }
+
+    // ── Benchmark logging ──
+
+    private const string BenchmarkQuestion = "  what did we decide about the power brick  ";
+
+    [Fact]
+    public async Task RetrieveAsync_WithBenchmarkRunLabel_LogsRowWithHashesAndBothIdOrders()
+    {
+        var (repo, store) = ThreeCandidates();
+        // The reranker prefers c3, which vector search ranked last: the row must show the search's
+        // order before reranking and the reranker's order after.
+        var reranker = new ScriptedReranker((_, _, _) => [new RerankResult(2, 0.95f), new RerankResult(0, 0.80f)]);
+        var logger = new ListLogger<MemoryRetriever>();
+
+        await TestRetriever.Create(store, repo,
+                options: new RagOptions { UseReranking = true, BenchmarkRunLabel = "test-run" },
+                reranker: reranker,
+                logger: logger)
+            .RetrieveAsync(BenchmarkQuestion, limit: 2, minScore: 0.5f);
+
+        var row = Assert.Single(logger.Infos, m => m.StartsWith("Benchmark retrieval:"));
+        Assert.Contains("Run=test-run", row);
+        Assert.Contains($"QuestionHash={BenchmarkLog.Hash("what did we decide about the power brick")}", row);
+        Assert.Contains($"SearchHash={BenchmarkLog.Hash("what did we decide about the power brick")}", row);
+        Assert.Contains("BeforeReranking=[c1,c2,c3]", row);
+        Assert.Contains("AfterReranking=[c3,c1]", row);
+    }
+
+    [Fact]
+    public async Task RetrieveAsync_BenchmarkRow_HashesTheQuestionTrimmed_AndLogsNoText()
+    {
+        var (repo, store) = ThreeCandidates();
+        var logger = new ListLogger<MemoryRetriever>();
+
+        await TestRetriever.Create(store, repo,
+                options: new RagOptions { BenchmarkRunLabel = "test-run" },
+                logger: logger)
+            .RetrieveAsync(BenchmarkQuestion, limit: 2, minScore: 0.5f);
+
+        var row = Assert.Single(logger.Infos, m => m.StartsWith("Benchmark retrieval:"));
+        // Leading and trailing whitespace is not part of the question's identity across runs.
+        Assert.Contains($"QuestionHash={BenchmarkLog.Hash("what did we decide about the power brick")}", row);
+        // The row identifies the question and the hits by hash and id only.
+        Assert.DoesNotContain("power brick", row);
+        Assert.DoesNotContain("Content of", row);
+    }
+
+    [Fact]
+    public async Task RetrieveAsync_WithAQuestionDifferentFromTheSearchString_HashesTheQuestionNotTheSearch()
+    {
+        // The tool path: the model rewrites the user's question into a search query. The row's question
+        // hash must still identify the user's question, so the turn's rows correlate across runs.
+        var (repo, store) = ThreeCandidates();
+        var logger = new ListLogger<MemoryRetriever>();
+
+        await TestRetriever.Create(store, repo,
+                options: new RagOptions { BenchmarkRunLabel = "test-run" },
+                logger: logger)
+            .RetrieveAsync("65W charger sufficient", limit: 2, minScore: 0.5f,
+                question: "what did we decide about the power brick");
+
+        var row = Assert.Single(logger.Infos, m => m.StartsWith("Benchmark retrieval:"));
+        Assert.Contains($"QuestionHash={BenchmarkLog.Hash("what did we decide about the power brick")}", row);
+        Assert.Contains($"SearchHash={BenchmarkLog.Hash("65W charger sufficient")}", row);
+        // Neither the question nor the search string is logged, in either hash's place.
+        Assert.DoesNotContain("power brick", row);
+        Assert.DoesNotContain("charger", row);
+    }
+
+    [Fact]
+    public async Task RetrieveAsync_NoHits_LogsBenchmarkRowWithEmptyIdLists()
+    {
+        // A retrieval that found nothing is still a benchmark data point: its row must exist, or the
+        // question silently disappears from the run's results.
+        var logger = new ListLogger<MemoryRetriever>();
+
+        await TestRetriever.Create(new FakeSearchVectorStore([]),
+                options: new RagOptions { BenchmarkRunLabel = "test-run" },
+                logger: logger)
+            .RetrieveAsync("query", limit: 2, minScore: 0.5f);
+
+        var row = Assert.Single(logger.Infos, m => m.StartsWith("Benchmark retrieval:"));
+        Assert.Contains("BeforeReranking=[]", row);
+        Assert.Contains("AfterReranking=[]", row);
+    }
+
+    [Fact]
+    public async Task RetrieveAsync_WithoutBenchmarkRunLabel_LogsNoBenchmarkRow()
+    {
+        var (repo, store) = ThreeCandidates();
+        var logger = new ListLogger<MemoryRetriever>();
+
+        await TestRetriever.Create(store, repo, logger: logger)
+            .RetrieveAsync("query", limit: 2, minScore: 0.5f);
+
+        Assert.DoesNotContain(logger.Infos, m => m.StartsWith("Benchmark"));
     }
 
     private sealed class RecordingVectorStore : IVectorStore
