@@ -19,6 +19,12 @@ public record RerankResult(int Index, float Score);
 public interface IReranker
 {
     /// <summary>
+    /// The reranking model's identifier, so a retrieval or benchmark run can report which model
+    /// ranked its candidates.
+    /// </summary>
+    string? ModelId { get; }
+
+    /// <summary>
     /// Scores <paramref name="documents"/> against <paramref name="query"/> and returns at most
     /// <paramref name="topN"/> results, most relevant first.
     /// </summary>

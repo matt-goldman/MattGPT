@@ -33,6 +33,9 @@ public class CohereCompatibleReranker(
         ?? throw new InvalidOperationException($"{LlmOptions.SectionName}:{nameof(LlmOptions.RerankingModelId)} is required for reranking.");
     private readonly string? _apiKey = llmOptions.Value.RerankingApiKey;
 
+    /// <summary>The reranking model this reranker scores with.</summary>
+    public string ModelId => _modelId;
+
     /// <inheritdoc />
     public async Task<IReadOnlyList<RerankResult>> RerankAsync(
         string query, IReadOnlyList<string> documents, int topN, CancellationToken ct = default)

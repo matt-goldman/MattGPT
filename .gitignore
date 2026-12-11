@@ -427,6 +427,6 @@ FodyWeavers.xsd
 .idea/*
 
 # local only temp files
-/scratch/*
+scratch/*
 
 .vscode/

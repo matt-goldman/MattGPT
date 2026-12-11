@@ -31,7 +31,18 @@ public record ChatSource(
 }
 
 /// <summary>The result of a RAG-augmented chat request.</summary>
-public record RagChatResponse(string Answer, IReadOnlyList<ChatSource> Sources);
+/// <param name="PromptTokens">The prompt's token count, as the model reported it; null when it reported none.</param>
+/// <param name="CompletionTokens">The answer's token count, as the model reported it; null when it reported none.</param>
+/// <param name="Retrieval">
+/// Diagnostics for the turn's automatic retrieval, when it ran; null when it did not. The benchmark
+/// endpoint reports these; the chat endpoints ignore them.
+/// </param>
+public record RagChatResponse(
+    string Answer,
+    IReadOnlyList<ChatSource> Sources,
+    long? PromptTokens = null,
+    long? CompletionTokens = null,
+    RetrievalDiagnostics? Retrieval = null);
 
 /// <summary>A single streamed chunk from the RAG pipeline.</summary>
 /// <param name="Text">Incremental text token (null for non-text frames).</param>
@@ -156,15 +167,26 @@ You MUST respond with a single JSON object and nothing else — no markdown fenc
     /// <summary>
     /// Runs the full RAG pipeline for a user query and returns the LLM answer with sources.
     /// </summary>
-    public async Task<RagChatResponse> ChatAsync(string query, ChatSession? session = null, CancellationToken ct = default)
+    /// <param name="runLabel">
+    /// The benchmark run label for this turn, overriding <see cref="RagOptions.BenchmarkRunLabel"/>
+    /// for the turn's benchmark rows; the configured label applies when not supplied, and no rows are
+    /// logged when neither is set.
+    /// </param>
+    public async Task<RagChatResponse> ChatAsync(
+        string query, ChatSession? session = null, string? runLabel = null, CancellationToken ct = default)
     {
         logger.LogInformation("RAG ChatAsync called. Query: {Query}, Mode: {Mode}, DiagnosticMode: {Diagnostic}",
             query, _options.Mode, _options.DiagnosticMode);
 
-        PrepareTools(session, query);
+        // Every benchmark row for the turn carries one label: the request's own when it has one, else
+        // the configured one. Resolved once so the retrieval rows, the search tool's rows and the chat
+        // row cannot drift apart within a turn.
+        var benchmarkRunLabel = string.IsNullOrWhiteSpace(runLabel) ? _options.BenchmarkRunLabel : runLabel;
+
+        PrepareTools(session, query, benchmarkRunLabel);
 
         // 1. Automatic retrieval (full, light, or none depending on mode).
-        var (memories, autoRetrievalRan) = await AutoRetrieveAsync(query, session, ct);
+        var (memories, autoRetrievalRan) = await AutoRetrieveAsync(query, session, benchmarkRunLabel, ct);
 
         // 2. Fetch user profile and system prompt for context.
         var userProfile = userProfileRepository is not null
@@ -190,7 +212,7 @@ You MUST respond with a single JSON object and nothing else — no markdown fenc
 
         logger.LogDebug("LLM response length: {ResponseLength} chars.", rawText.Length);
 
-        LogBenchmarkChat(query, response.Usage?.InputTokenCount);
+        LogBenchmarkChat(query, response.Usage?.InputTokenCount, benchmarkRunLabel);
 
         // 5. In diagnostic mode, parse the JSON response and log the reasoning.
         var answerText = _options.DiagnosticMode
@@ -200,7 +222,8 @@ You MUST respond with a single JSON object and nothing else — no markdown fenc
         // 6. Merge sources from auto-retrieval and any tool invocations.
         var sources = CollectAllSources(memories.Results, memories.Conversations);
 
-        return new RagChatResponse(answerText, sources);
+        return new RagChatResponse(answerText, sources,
+            response.Usage?.InputTokenCount, response.Usage?.OutputTokenCount, memories.Diagnostics);
     }
 
     /// <summary>
@@ -227,10 +250,11 @@ You MUST respond with a single JSON object and nothing else — no markdown fenc
         logger.LogInformation("RAG ChatStreamAsync called. Query: {Query}, Mode: {Mode}, DiagnosticMode: {Diagnostic}",
             query, _options.Mode, _options.DiagnosticMode);
 
-        PrepareTools(session, query);
+        // Streaming turns have no per-request benchmark label; the configured one applies.
+        PrepareTools(session, query, _options.BenchmarkRunLabel);
 
         // 1. Automatic retrieval (full, light, or none depending on mode).
-        var (memories, autoRetrievalRan) = await AutoRetrieveAsync(query, session, ct);
+        var (memories, autoRetrievalRan) = await AutoRetrieveAsync(query, session, _options.BenchmarkRunLabel, ct);
 
         // 2. Fetch user profile and system prompt for context.
         var userProfile = userProfileRepository is not null
@@ -344,7 +368,7 @@ You MUST respond with a single JSON object and nothing else — no markdown fenc
             // One benchmark row per streamed turn, whether or not it produced answer text: the question
             // hash ties it to the turn's retrieval rows, and the token count is whatever the provider
             // reported mid-stream (null when it reported none).
-            LogBenchmarkChat(query, stats.PromptTokens);
+            LogBenchmarkChat(query, stats.PromptTokens, _options.BenchmarkRunLabel);
 
             if (!hasAnswer)
             {
@@ -457,7 +481,7 @@ You MUST respond with a single JSON object and nothing else — no markdown fenc
     /// whether retrieval ran at all.
     /// </returns>
     private async Task<(MemoryRetrievalResult Memories, bool Ran)> AutoRetrieveAsync(
-        string query, ChatSession? session, CancellationToken ct)
+        string query, ChatSession? session, string? runLabel, CancellationToken ct)
     {
         if (!ShouldAutoRetrieve(session))
             return (MemoryRetrievalResult.Empty, false);
@@ -468,7 +492,8 @@ You MUST respond with a single JSON object and nothing else — no markdown fenc
             _options.Mode, topK, EffectiveMinScore);
 
         var memories = await retriever.RetrieveAsync(
-            query, topK, EffectiveMinScore, CurrentSessionConversationId(session), question: query, ct: ct);
+            query, topK, EffectiveMinScore, CurrentSessionConversationId(session),
+            question: query, runLabel: runLabel, ct: ct);
         return (memories, true);
     }
 
@@ -504,10 +529,11 @@ You MUST respond with a single JSON object and nothing else — no markdown fenc
     /// <summary>
     /// Readies the tools for a turn: clears the sources they have accumulated, so a turn reports only
     /// what was retrieved during that turn, tells them which session is current so it is excluded
-    /// from their results, and tells the search tool the user's question so its retrieval rows can be
-    /// correlated with the turn even when the model rewrites the question into a search query.
+    /// from their results, tells the search tool the user's question so its retrieval rows can be
+    /// correlated with the turn even when the model rewrites the question into a search query, and
+    /// tells it the turn's benchmark label so its rows carry the same label as the rest of the turn.
     /// </summary>
-    private void PrepareTools(ChatSession? session, string query)
+    private void PrepareTools(ChatSession? session, string query, string? runLabel)
     {
         var exclude = CurrentSessionConversationId(session);
 
@@ -516,6 +542,7 @@ You MUST respond with a single JSON object and nothing else — no markdown fenc
             searchMemoriesTool.ResetSources();
             searchMemoriesTool.ExcludeConversationId = exclude;
             searchMemoriesTool.CurrentQuestion = query;
+            searchMemoriesTool.RunLabel = runLabel;
         }
 
         if (keywordSearchMemoriesTool is not null)
@@ -532,17 +559,17 @@ You MUST respond with a single JSON object and nothing else — no markdown fenc
     private static string? CurrentSessionConversationId(ChatSession? session) => session?.SessionId.ToString();
 
     /// <summary>
-    /// Logs the benchmark chat row for this turn, when a run label is configured
-    /// (<see cref="RagOptions.BenchmarkRunLabel"/>): the same question hash the turn's retrieval rows
-    /// carry, so a retrieval and its chat can be joined, and the prompt's token count as the model
-    /// reported it. No text is logged.
+    /// Logs the benchmark chat row for this turn, when the turn has a run label in effect — the
+    /// request's own or the configured one (<see cref="RagOptions.BenchmarkRunLabel"/>): the same
+    /// question hash the turn's retrieval rows carry, so a retrieval and its chat can be joined, and
+    /// the prompt's token count as the model reported it. No text is logged.
     /// </summary>
-    private void LogBenchmarkChat(string query, long? promptTokens)
+    private void LogBenchmarkChat(string query, long? promptTokens, string? runLabel)
     {
-        if (_options.BenchmarkRunLabel is not { } runLabel)
+        if (runLabel is not { } label)
             return;
 
-        BenchmarkLog.LogChat(logger, runLabel, BenchmarkLog.Hash(query), promptTokens);
+        BenchmarkLog.LogChat(logger, label, BenchmarkLog.Hash(query), promptTokens);
     }
 
     /// <summary>

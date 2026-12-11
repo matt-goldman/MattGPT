@@ -512,8 +512,10 @@ public class MemoryRetrieverTests
     }
 
     private sealed class ScriptedReranker(
-        Func<string, IReadOnlyList<string>, int, IReadOnlyList<RerankResult>> handler) : IReranker
+        Func<string, IReadOnlyList<string>, int, IReadOnlyList<RerankResult>> handler,
+        string? modelId = null) : IReranker
     {
+        public string? ModelId => modelId;
         public string? LastQuery { get; private set; }
         public IReadOnlyList<string>? LastDocuments { get; private set; }
         public int? LastTopN { get; private set; }
@@ -696,6 +698,169 @@ public class MemoryRetrieverTests
             .RetrieveAsync("query", limit: 2, minScore: 0.5f);
 
         Assert.DoesNotContain(logger.Infos, m => m.StartsWith("Benchmark"));
+    }
+
+    [Fact]
+    public async Task RetrieveAsync_WithRunLabel_OverridesTheConfiguredLabelForTheRow()
+    {
+        // A scripted benchmark run varies the label per request; the request's label wins for its rows.
+        var (repo, store) = ThreeCandidates();
+        var logger = new ListLogger<MemoryRetriever>();
+
+        await TestRetriever.Create(store, repo,
+                options: new RagOptions { BenchmarkRunLabel = "configured" },
+                logger: logger)
+            .RetrieveAsync("query", limit: 2, minScore: 0.5f, runLabel: "request");
+
+        var row = Assert.Single(logger.Infos, m => m.StartsWith("Benchmark retrieval:"));
+        Assert.Contains("Run=request", row);
+        Assert.DoesNotContain("configured", row);
+    }
+
+    [Fact]
+    public async Task RetrieveAsync_WithRunLabelAndNoConfiguredLabel_LogsTheRow()
+    {
+        var (repo, store) = ThreeCandidates();
+        var logger = new ListLogger<MemoryRetriever>();
+
+        await TestRetriever.Create(store, repo, logger: logger)
+            .RetrieveAsync("query", limit: 2, minScore: 0.5f, runLabel: "request");
+
+        var row = Assert.Single(logger.Infos, m => m.StartsWith("Benchmark retrieval:"));
+        Assert.Contains("Run=request", row);
+    }
+
+    // ── Benchmark diagnostics ──
+
+    [Fact]
+    public async Task RetrieveAsync_Reranked_DiagnosticsTraceEveryCandidateAndTheRetainedSet()
+    {
+        var (repo, store) = ThreeCandidates();
+        // The reranker prefers c3 — which vector search ranked last — and returns two of the three.
+        var reranker = new ScriptedReranker(
+            (_, _, _) => [new RerankResult(2, 0.95f), new RerankResult(0, 0.80f)], modelId: "rerank-test");
+
+        var result = await TestRetriever.Create(store, repo,
+                options: new RagOptions { UseReranking = true, RetainedConversations = 2 },
+                embeddingGenerator: new FakeEmbeddingGenerator([0.1f, 0.2f, 0.3f], "embed-test"),
+                reranker: reranker)
+            .RetrieveAsync("query", limit: 2, minScore: 0.5f);
+
+        var diagnostics = result.Diagnostics;
+        Assert.NotNull(diagnostics);
+        Assert.Equal(RetrievalPath.Reranked, diagnostics.Path);
+        Assert.Equal("embed-test", diagnostics.EmbeddingModelId);
+        Assert.Equal("rerank-test", diagnostics.RerankerModelId);
+        Assert.Equal(120, diagnostics.ChunkCandidates); // max(limit, RerankCandidateCount) * multiplier
+        Assert.Equal(3, diagnostics.ChunkHits);
+        Assert.Equal(2, diagnostics.Cap);
+        Assert.Equal(0.95f, diagnostics.TopScore);
+        Assert.Equal(0.57f, diagnostics.RelativeFloor ?? 0f, 2);
+
+        // Candidates are traced in pooled (pre-rerank) order, with the reranker's score and rank where
+        // it returned one; c2 was not returned by the reranker, so it has neither.
+        Assert.Equal(["c1", "c2", "c3"], diagnostics.Candidates.Select(c => c.ConversationId));
+
+        var c1 = diagnostics.Candidates.Single(c => c.ConversationId == "c1");
+        Assert.Equal(0.9f, c1.PreRerankScore);
+        Assert.Equal(0.80f, c1.PostRerankScore);
+        Assert.Equal(2, c1.PostRerankRank);
+        Assert.True(c1.Retained);
+
+        var c2 = diagnostics.Candidates.Single(c => c.ConversationId == "c2");
+        Assert.Null(c2.PostRerankScore);
+        Assert.Null(c2.PostRerankRank);
+        Assert.False(c2.Retained);
+
+        var c3 = diagnostics.Candidates.Single(c => c.ConversationId == "c3");
+        Assert.Equal(0.2f, c3.PreRerankScore);
+        Assert.Equal(0.95f, c3.PostRerankScore);
+        Assert.Equal(1, c3.PostRerankRank);
+        Assert.True(c3.Retained);
+
+        // The retained array is the retained set in retained order, with the reranked scores.
+        Assert.Equal(["c3", "c1"], diagnostics.RetainedConversations.Select(s => s.ConversationId));
+        Assert.Equal(0.95f, diagnostics.RetainedConversations[0].Score);
+    }
+
+    [Fact]
+    public async Task RetrieveAsync_WithoutReranking_DiagnosticsCarryNoRerankFields()
+    {
+        var repo = new FakeConversationRepository();
+        repo.Seed([MakeConversation("c1"), MakeConversation("c2")]);
+        var store = new FakeSearchVectorStore(
+        [
+            new VectorSearchResult("c1", 0.9f, "C1", null),
+            new VectorSearchResult("c2", 0.3f, "C2", null),
+        ]);
+
+        var result = await TestRetriever.Create(store, repo, options: MessageChunking(relative: 0f))
+            .RetrieveAsync("query", limit: 5, minScore: 0.5f);
+
+        var diagnostics = result.Diagnostics;
+        Assert.NotNull(diagnostics);
+        Assert.Equal(RetrievalPath.Vector, diagnostics.Path);
+        Assert.Null(diagnostics.RerankerModelId);
+        Assert.Null(diagnostics.RelativeFloor); // ratio 0: no floor applied
+        Assert.Equal(0.9f, diagnostics.TopScore);
+        Assert.Equal(5, diagnostics.Cap); // max(limit, RetainedConversations)
+
+        var c1 = diagnostics.Candidates.Single(c => c.ConversationId == "c1");
+        Assert.True(c1.Retained);
+        Assert.Null(c1.PostRerankScore);
+        Assert.Null(c1.PostRerankRank);
+
+        // Below MinScore: traced, but not retained.
+        var c2 = diagnostics.Candidates.Single(c => c.ConversationId == "c2");
+        Assert.False(c2.Retained);
+    }
+
+    [Fact]
+    public async Task RetrieveAsync_RerankerFailure_DiagnosticsReportTheFallbackPath()
+    {
+        var (repo, store) = ThreeCandidates();
+        var reranker = new ScriptedReranker(
+            (_, _, _) => throw new InvalidOperationException("reranker unreachable"), modelId: "rerank-test");
+
+        var result = await TestRetriever.Create(store, repo,
+                options: new RagOptions { UseReranking = true, RetainedConversations = 2 },
+                reranker: reranker)
+            .RetrieveAsync("query", limit: 2, minScore: 0.5f);
+
+        var diagnostics = result.Diagnostics;
+        Assert.NotNull(diagnostics);
+        Assert.Equal(RetrievalPath.RerankerFallback, diagnostics.Path);
+        // The run is still attributed to the reranker that was meant to score it.
+        Assert.Equal("rerank-test", diagnostics.RerankerModelId);
+        Assert.All(diagnostics.Candidates, c =>
+        {
+            Assert.Null(c.PostRerankScore);
+            Assert.Null(c.PostRerankRank);
+        });
+
+        // The fallback applies MinScore: c3 (0.2) is traced but not retained.
+        Assert.False(diagnostics.Candidates.Single(c => c.ConversationId == "c3").Retained);
+        Assert.True(diagnostics.Candidates.Single(c => c.ConversationId == "c1").Retained);
+    }
+
+    [Fact]
+    public async Task RetrieveAsync_NoHits_DiagnosticsReportTheEmptyPath()
+    {
+        var result = await TestRetriever.Create(new FakeSearchVectorStore([]),
+                options: new RagOptions { RetainedConversations = 2, ChunkCandidateMultiplier = 3 })
+            .RetrieveAsync("query", limit: 2, minScore: 0.5f);
+
+        var diagnostics = result.Diagnostics;
+        Assert.NotNull(diagnostics);
+        Assert.Equal(RetrievalPath.Empty, diagnostics.Path);
+        Assert.Empty(diagnostics.Candidates);
+        Assert.Empty(diagnostics.RetainedConversations);
+        Assert.Null(diagnostics.TopScore);
+        Assert.Null(diagnostics.RelativeFloor);
+        Assert.Equal(2, diagnostics.Cap);
+        // conversationCandidates = max(limit, RetainedConversations) = 2, times the multiplier.
+        Assert.Equal(6, diagnostics.ChunkCandidates);
+        Assert.Equal(0, diagnostics.ChunkHits);
     }
 
     private sealed class RecordingVectorStore : IVectorStore

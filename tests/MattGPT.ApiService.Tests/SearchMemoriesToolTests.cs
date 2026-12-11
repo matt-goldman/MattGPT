@@ -249,6 +249,30 @@ public class SearchMemoriesToolTests
         Assert.Contains($"QuestionHash={BenchmarkLog.Hash("python decorators")}", row);
         Assert.Contains($"SearchHash={BenchmarkLog.Hash("python decorators")}", row);
     }
+
+    [Fact]
+    public async Task SearchMemoriesAsync_WithRunLabel_LogsTheRowWithTheTurnsLabel()
+    {
+        // The turn hands its benchmark label to the tool, so this tool's retrieval rows carry the
+        // same label as the rest of the turn — even when a different label is configured.
+        var repo = new FakeConversationRepository();
+        repo.Seed([MakeConversation("c1", "Python Help", "Helped with decorators")]);
+        var retrieverLogger = new ListLogger<MemoryRetriever>();
+        var options = new RagOptions { BenchmarkRunLabel = "configured" };
+        var tool = new SearchMemoriesTool(
+            TestRetriever.Create(
+                new FakeSearchVectorStore([new("c1", 0.9f, "Python Help", null)]), repo,
+                options: options, logger: retrieverLogger),
+            Options.Create(options),
+            NullLogger<SearchMemoriesTool>.Instance);
+        tool.RunLabel = "request";
+
+        await tool.SearchMemoriesAsync("python decorators");
+
+        var row = Assert.Single(retrieverLogger.Infos, m => m.StartsWith("Benchmark retrieval:"));
+        Assert.Contains("Run=request", row);
+        Assert.DoesNotContain("configured", row);
+    }
 }
 
 /// <summary>

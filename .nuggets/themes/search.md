@@ -1,19 +1,50 @@
 # Search
 
+## 2026-12-11 — Benchmark endpoint: `POST /benchmark/chat`, retrieval diagnostics, and two C# traps when extending the retrieval result
+
+**Context:** Adding the scripted benchmark route: answer + run diagnostics (models, tokens, counts,
+cap/floor, per-candidate trace, retained conversations), with a per-request run label.
+**Observation:** Every `MemoryRetriever.RetrieveAsync` exit now attaches a `RetrievalDiagnostics`
+(`Services/RetrievalDiagnostics.cs`) to the `MemoryRetrievalResult`, assembled by `BuildDiagnostics`
+from the pooled candidates, the reranked order and the `RetainedBreadth` that `ApplyRetainedBreadth`
+and `FilterAndLoadAsync` now return — so cap/floor/top score in the diagnostics are the values actually
+applied, not recomputed. `RagService.ChatAsync` carries the token counts and that diagnostics on
+`RagChatResponse` (`PromptTokens`/`CompletionTokens`/`Retrieval`); `BenchmarkEndpoints` maps them to
+the response DTO. The route is stateless (`session: null`), so the automatic pass always runs except
+in ToolsOnly mode, where `Retrieval` is null and the endpoint reports null retrieval fields and empty
+arrays. The run label is resolved once per request (`request.RunLabel ?? RAG:BenchmarkRunLabel`) in
+`ChatAsync` and handed to retrieval, the search tool (`RunLabel` property, set by `PrepareTools` like
+`CurrentQuestion`) and the chat row, so a turn's rows cannot drift apart. `IReranker` gained
+`ModelId` (the report of which reranker ran); `CohereCompatibleReranker` reads it from config.
+**Gotchas (both bit during implementation):**
+1. Adding a positional member to `MemoryRetrievalResult` breaks every deconstruction of it — the
+   record's synthesised `Deconstruct` wants all members. `SearchMemoriesTool` was one; add `_, ` or
+   use properties.
+2. CS0136: a deconstruction inside `RetrieveAsync`'s nested `if`/`catch` blocks cannot reuse a name
+   (`breadth`, `conversations`) that the method body declares later — C# forbids nested-scope names
+   colliding with an enclosing scope regardless of declaration order. Name them per exit
+   (`vectorBreadth`, `fallbackBreadth`, …).
+**Pointer:** `src/API/MattGPT.ApiService/Endpoints/BenchmarkEndpoints.cs`,
+`Services/RetrievalDiagnostics.cs`, `Services/MemoryRetriever.cs` (`BuildDiagnostics`, `RetainedBreadth`),
+`Services/RagService.cs` (`ChatAsync`'s `runLabel` parameter), `src/Common/Contracts/Services/IReranker.cs`
+**Tags:** code-path, search, rag, benchmark, gotcha
+
 ## 2026-12-11 — Benchmark retrieval rows: where they are logged, what gates them, and the question-vs-search hash
 
 **Context:** Adding per-retrieval benchmark logging for embedding/reranker comparisons (051 Phase 0/3 evidence).
 **Observation:** `MemoryRetriever.LogBenchmarkRetrieval` logs one row per `RetrieveAsync` exit — empty hits,
 non-reranked, reranked, and reranker-fallback — via `Services/BenchmarkLog.cs`: run label
-(`RagOptions.BenchmarkRunLabel`, config `RAG:BenchmarkRunLabel`; **empty label = no benchmark rows at all**,
-the gate for both retrieval and chat rows), SHA-256 lowercase-hex hashes of the trimmed question and search
-string, and the candidate conversation ids before/after reranking (pooled order vs the reranker's output
-order). No text is logged. The two hashes differ by design: `QuestionHash` identifies the *user's question*
-(the turn's stable identity across runs), `SearchHash` the exact embedded string. `RetrieveAsync` takes an
-optional `question` for this: `RagService` passes its own query (auto path — same text); `SearchMemoriesTool`
-passes the turn's user question via its `CurrentQuestion` property (set by `RagService.PrepareTools`), since
-the tool path searches the model's rewrite. Null `question` falls back to hashing the search string.
-`BenchmarkLog.Hash` is pinned by a known-answer test — changing the algorithm orphans every earlier row.
+(`RagOptions.BenchmarkRunLabel`, config `RAG:BenchmarkRunLabel`; **null label = no benchmark rows at all**,
+the gate for both retrieval and chat rows; a per-request `runLabel` — `RetrieveAsync`'s parameter, see the
+benchmark-endpoint nugget above — overrides the configured one for that turn's rows), SHA-256 lowercase-hex
+hashes of the trimmed question and search string, and the candidate conversation ids before/after reranking
+(pooled order vs the reranker's output order). No text is logged. The two hashes differ by design:
+`QuestionHash` identifies the *user's question* (the turn's stable identity across runs), `SearchHash` the
+exact embedded string. `RetrieveAsync` takes an optional `question` for this: `RagService` passes its own
+query (auto path — same text); `SearchMemoriesTool` passes the turn's user question via its
+`CurrentQuestion` property (set by `RagService.PrepareTools`), since the tool path searches the model's
+rewrite. Null `question` falls back to hashing the search string. `BenchmarkLog.Hash` is pinned by a
+known-answer test — changing the algorithm orphans every earlier row.
 **Pointer:** `src/API/MattGPT.ApiService/Services/MemoryRetriever.cs` (`LogBenchmarkRetrieval`,
 `RetrieveAsync`'s `question` parameter), `Services/BenchmarkLog.cs`, `Services/SearchMemoriesTool.cs`
 (`CurrentQuestion`), `Services/RagService.cs` (`PrepareTools`), `src/Common/Contracts/RagOptions.cs`

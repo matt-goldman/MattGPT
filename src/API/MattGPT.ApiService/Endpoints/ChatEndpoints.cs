@@ -16,7 +16,7 @@ public static class ChatEndpoints
             var session = await sessionService.GetOrCreateAsync(request.SessionId, ct);
             await sessionService.AddUserMessageAsync(session, request.Message, ct);
 
-            var result = await ragService.ChatAsync(request.Message, session, ct);
+            var result = await ragService.ChatAsync(request.Message, session, ct: ct);
 
             if (!string.IsNullOrWhiteSpace(result.Answer))
                 await sessionService.AddAssistantMessageAsync(session, result.Answer, result.Sources, ct);

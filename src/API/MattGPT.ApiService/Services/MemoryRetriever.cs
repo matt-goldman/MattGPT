@@ -23,10 +23,17 @@ namespace MattGPT.ApiService.Services;
 /// Per conversation, the chunks carried to generation: the matching chunks plus their neighbours, in
 /// document order, with overlapping windows merged. Empty for a conversation that could not be loaded.
 /// </param>
+/// <param name="Diagnostics">
+/// What this retrieval did — the models involved, the candidate and chunk counts, the retention
+/// thresholds applied, and every candidate's journey — produced by every
+/// <see cref="MemoryRetriever.RetrieveAsync"/> exit. Null when no retrieval ran (the empty result a
+/// skipped automatic pass returns).
+/// </param>
 public record MemoryRetrievalResult(
     IReadOnlyList<VectorSearchResult> Results,
     IReadOnlyDictionary<string, StoredConversation> Conversations,
-    IReadOnlyDictionary<string, IReadOnlyList<ConversationChunk>> MatchingChunks)
+    IReadOnlyDictionary<string, IReadOnlyList<ConversationChunk>> MatchingChunks,
+    RetrievalDiagnostics? Diagnostics = null)
 {
     /// <summary>A result with no hits.</summary>
     public static MemoryRetrievalResult Empty { get; } = new(
@@ -92,6 +99,17 @@ public class MemoryRetriever(
     }
 
     /// <summary>
+    /// The outcome of applying the retained breadth to a ranked list: which candidates were retained,
+    /// the cap and relative floor that were applied (null floor: none applied), and the best ranked
+    /// score they were measured against (null: nothing was ranked).
+    /// </summary>
+    private sealed record RetainedBreadth(
+        IReadOnlyList<Candidate> Retained,
+        int Cap,
+        float? TopScore,
+        float? Floor);
+
+    /// <summary>
     /// Retrieves past conversations relevant to <paramref name="query"/>.
     /// </summary>
     /// <param name="query">The text to search for, matched by meaning.</param>
@@ -115,10 +133,15 @@ public class MemoryRetriever(
     /// identifies the turn. Used by the benchmark row alone — hashed, never logged as text — and
     /// defaults to <paramref name="query"/> when not supplied.
     /// </param>
+    /// <param name="runLabel">
+    /// The benchmark run label for this request, overriding <see cref="RagOptions.BenchmarkRunLabel"/>
+    /// for this retrieval's benchmark row; the configured label applies when not supplied, and no row
+    /// is logged when neither is set.
+    /// </param>
     /// <param name="ct">Cancellation token.</param>
     public async Task<MemoryRetrievalResult> RetrieveAsync(
         string query, int limit, float minScore, string? excludeConversationId = null,
-        string? question = null, CancellationToken ct = default)
+        string? question = null, string? runLabel = null, CancellationToken ct = default)
     {
         var useReranking = UseReranking;
 
@@ -135,15 +158,27 @@ public class MemoryRetriever(
 
         if (pooled.Count == 0)
         {
-            LogBenchmarkRetrieval(query, question, [], []);
-            return MemoryRetrievalResult.Empty;
+            LogBenchmarkRetrieval(runLabel, query, question, [], []);
+            return MemoryRetrievalResult.Empty with
+            {
+                Diagnostics = BuildDiagnostics(
+                    RetrievalPath.Empty, chunkCandidates, chunkHits.Count, pooled, null,
+                    new RetainedBreadth([], CapFor(limit), null, null),
+                    new Dictionary<string, StoredConversation>()),
+            };
         }
 
         if (!useReranking)
         {
-            var nonReranked = await FilterAndLoadAsync(pooled, limit, minScore, ct);
-            LogBenchmarkRetrieval(query, question, pooled.Select(c => c.ConversationId), nonReranked.Results.Select(r => r.ConversationId));
-            return nonReranked;
+            var (nonReranked, vectorBreadth, vectorConversations) = await FilterAndLoadAsync(pooled, limit, minScore, ct);
+            LogBenchmarkRetrieval(runLabel, query, question,
+                pooled.Select(c => c.ConversationId), nonReranked.Results.Select(r => r.ConversationId));
+            return nonReranked with
+            {
+                Diagnostics = BuildDiagnostics(
+                    RetrievalPath.Vector, chunkCandidates, chunkHits.Count, pooled, null,
+                    vectorBreadth, vectorConversations),
+            };
         }
 
         // Load every candidate: the reranker reads the conversation's text, not the vector.
@@ -163,9 +198,16 @@ public class MemoryRetriever(
         {
             logger.LogWarning(ex,
                 "Reranking failed; falling back to vector-search order with MinScore={MinScore:F2}.", minScore);
-            var fallback = await FilterAndLoadAsync(pooled, limit, minScore, ct, conversations);
-            LogBenchmarkRetrieval(query, question, pooled.Select(c => c.ConversationId), fallback.Results.Select(r => r.ConversationId));
-            return fallback;
+            var (fallback, fallbackBreadth, fallbackConversations) =
+                await FilterAndLoadAsync(pooled, limit, minScore, ct, conversations);
+            LogBenchmarkRetrieval(runLabel, query, question,
+                pooled.Select(c => c.ConversationId), fallback.Results.Select(r => r.ConversationId));
+            return fallback with
+            {
+                Diagnostics = BuildDiagnostics(
+                    RetrievalPath.RerankerFallback, chunkCandidates, chunkHits.Count, pooled, null,
+                    fallbackBreadth, fallbackConversations),
+            };
         }
 
         var ranked = reranked
@@ -173,27 +215,38 @@ public class MemoryRetriever(
             .Select(r => pooled[r.Index] with { Best = pooled[r.Index].Best with { Score = r.Score } })
             .ToList();
 
-        var retained = ApplyRetainedBreadth(ranked, limit);
+        var breadth = ApplyRetainedBreadth(ranked, limit);
 
         logger.LogInformation(
             "Memory retrieval: {ChunkHits} chunk hit(s) over {Candidates} conversation(s); reranked and retained "
             + "{Retained} (top score {TopScore:F4}).",
-            chunkHits.Count, pooled.Count, retained.Count, retained.Count > 0 ? retained[0].Best.Score : 0f);
+            chunkHits.Count, pooled.Count, breadth.Retained.Count,
+            breadth.Retained.Count > 0 ? breadth.Retained[0].Best.Score : 0f);
 
-        LogBenchmarkRetrieval(query, question, pooled.Select(c => c.ConversationId), ranked.Select(c => c.ConversationId));
+        LogBenchmarkRetrieval(runLabel, query, question,
+            pooled.Select(c => c.ConversationId), ranked.Select(c => c.ConversationId));
 
-        return Build(retained, conversations);
+        var rerankedResult = Build(breadth.Retained, conversations);
+        return rerankedResult with
+        {
+            Diagnostics = BuildDiagnostics(
+                RetrievalPath.Reranked, chunkCandidates, chunkHits.Count, pooled, ranked, breadth, conversations),
+        };
     }
 
     /// <summary>
-    /// Logs the benchmark retrieval row for this query, when a run label is configured
-    /// (<see cref="RagOptions.BenchmarkRunLabel"/>): the conversation ids the embedding search
-    /// produced, in order, and the ids in the order they ended in after reranking. No text is logged.
+    /// Logs the benchmark retrieval row for this query, when a run label is in effect — the request's
+    /// own (<paramref name="runLabel"/>) or the configured one
+    /// (<see cref="RagOptions.BenchmarkRunLabel"/>); neither set means no row. The row carries the
+    /// conversation ids the embedding search produced, in order, and the ids in the order they ended
+    /// in after reranking. No text is logged.
     /// </summary>
     private void LogBenchmarkRetrieval(
-        string query, string? question, IEnumerable<string> beforeReranking, IEnumerable<string> afterReranking)
+        string? runLabel, string query, string? question,
+        IEnumerable<string> beforeReranking, IEnumerable<string> afterReranking)
     {
-        if (_options.BenchmarkRunLabel is not { } runLabel)
+        var label = runLabel ?? _options.BenchmarkRunLabel;
+        if (label is not { } runLabelEffective)
             return;
 
         // The question identifies the turn — the user's message on every path, so rows can be
@@ -203,7 +256,7 @@ public class MemoryRetriever(
         var questionHash = BenchmarkLog.Hash(question ?? query);
         var searchHash = BenchmarkLog.Hash(query);
 
-        BenchmarkLog.LogRetrieval(logger, runLabel, questionHash, searchHash,
+        BenchmarkLog.LogRetrieval(logger, runLabelEffective, questionHash, searchHash,
             [.. beforeReranking], [.. afterReranking]);
     }
 
@@ -299,12 +352,12 @@ public class MemoryRetriever(
     /// between the cosine and reranker scales, and it is skipped when the best score is not positive,
     /// where a ratio means nothing.
     /// </remarks>
-    private List<Candidate> ApplyRetainedBreadth(IReadOnlyList<Candidate> ranked, int limit)
+    private RetainedBreadth ApplyRetainedBreadth(IReadOnlyList<Candidate> ranked, int limit)
     {
-        if (ranked.Count == 0)
-            return [];
+        var cap = CapFor(limit);
 
-        var cap = Math.Max(limit, _options.RetainedConversations);
+        if (ranked.Count == 0)
+            return new RetainedBreadth([], cap, null, null);
 
         // The best score, not the first one: the order is the ranker's business, and a reranker that
         // returns its results unsorted must not make the floor meaningless.
@@ -332,21 +385,27 @@ public class MemoryRetriever(
                 retained.Count, ranked.Count, cap, applyThreshold ? floor : 0f, topScore);
         }
 
-        return retained;
+        return new RetainedBreadth(retained, cap, topScore, applyThreshold ? floor : null);
     }
+
+    /// <summary>The retention cap for a caller's limit: at least <see cref="RagOptions.RetainedConversations"/>.</summary>
+    private int CapFor(int limit) => Math.Max(limit, _options.RetainedConversations);
 
     /// <summary>
     /// The non-reranked result: the conversations whose pooled score is at or above
     /// <paramref name="minScore"/>, cut to the retained breadth, with their conversations and matching
     /// chunks. Uses <paramref name="loaded"/> when the conversations have already been fetched.
+    /// Returns the result together with the breadth that was applied and the conversations it was
+    /// measured against, so the caller can assemble the retrieval's diagnostics.
     /// </summary>
-    private async Task<MemoryRetrievalResult> FilterAndLoadAsync(
+    private async Task<(MemoryRetrievalResult Result, RetainedBreadth Breadth, IReadOnlyDictionary<string, StoredConversation> Conversations)> FilterAndLoadAsync(
         IReadOnlyList<Candidate> pooled,
         int limit,
         float minScore,
         CancellationToken ct,
         IReadOnlyDictionary<string, StoredConversation>? loaded = null)
     {
+        var cap = CapFor(limit);
         var relevant = pooled.Where(c => c.Best.Score >= minScore).ToList();
 
         logger.LogInformation(
@@ -362,21 +421,88 @@ public class MemoryRetriever(
         }
 
         if (relevant.Count == 0)
-            return MemoryRetrievalResult.Empty;
+            return (MemoryRetrievalResult.Empty, new RetainedBreadth([], cap, null, null),
+                loaded ?? new Dictionary<string, StoredConversation>());
 
-        var retained = ApplyRetainedBreadth(relevant, limit);
+        var breadth = ApplyRetainedBreadth(relevant, limit);
 
         if (loaded is not null)
-            return Build(retained, loaded);
+            return (Build(breadth.Retained, loaded), breadth, loaded);
 
         // Fetch the full conversations to enrich context.
-        var fullConversations = await repository.GetByIdsAsync(retained.Select(c => c.ConversationId), ct);
+        var fullConversations = await repository.GetByIdsAsync(breadth.Retained.Select(c => c.ConversationId), ct);
 
         logger.LogInformation(
             "Fetched {Found}/{Requested} full conversations for context enrichment.",
-            fullConversations.Count, retained.Count);
+            fullConversations.Count, breadth.Retained.Count);
 
-        return Build(retained, fullConversations.ToDictionary(c => c.ConversationId));
+        var conversations = fullConversations.ToDictionary(c => c.ConversationId);
+        return (Build(breadth.Retained, conversations), breadth, conversations);
+    }
+
+    /// <summary>
+    /// Assembles the diagnostics for one retrieval: every pooled candidate's journey — pooled score,
+    /// matched chunks, the reranker's score and rank when it ran, and retention — plus the retained
+    /// conversations, with the candidate counts and thresholds that produced them.
+    /// </summary>
+    /// <param name="path">Which stage of <see cref="RetrieveAsync"/> produced the retained set.</param>
+    /// <param name="chunkCandidates">How many chunk hits were asked of the vector store.</param>
+    /// <param name="chunkHits">How many chunk hits the vector store returned.</param>
+    /// <param name="pooled">The pooled candidates, in pooled (pre-rerank) order.</param>
+    /// <param name="ranked">
+    /// The candidates in ranked order with their reranked scores, or null when the reranker did not run.
+    /// </param>
+    /// <param name="breadth">The breadth that was applied: retained set, cap, floor and top score.</param>
+    /// <param name="conversations">The loaded conversations, for resolving each retained hit's source.</param>
+    private RetrievalDiagnostics BuildDiagnostics(
+        RetrievalPath path,
+        int chunkCandidates,
+        int chunkHits,
+        IReadOnlyList<Candidate> pooled,
+        IReadOnlyList<Candidate>? ranked,
+        RetainedBreadth breadth,
+        IReadOnlyDictionary<string, StoredConversation> conversations)
+    {
+        // The reranker's score and rank by conversation id: absent for candidates the reranker did not
+        // return (outside its top-N), and for every candidate when it did not run.
+        var rankById = new Dictionary<string, int>();
+        var scoreById = new Dictionary<string, float>();
+        if (ranked is not null)
+        {
+            for (var i = 0; i < ranked.Count; i++)
+            {
+                rankById[ranked[i].ConversationId] = i + 1;
+                scoreById[ranked[i].ConversationId] = ranked[i].Best.Score;
+            }
+        }
+
+        var retainedIds = breadth.Retained.Select(c => c.ConversationId).ToHashSet();
+
+        var candidates = new List<RetrievalCandidateTrace>(pooled.Count);
+        foreach (var candidate in pooled)
+        {
+            var id = candidate.ConversationId;
+            candidates.Add(new RetrievalCandidateTrace(
+                id,
+                candidate.Best.Title,
+                candidate.Best.Score,
+                candidate.MatchedOrdinals.Count,
+                scoreById.TryGetValue(id, out var postScore) ? postScore : null,
+                rankById.TryGetValue(id, out var postRank) ? postRank : null,
+                retainedIds.Contains(id)));
+        }
+
+        return new RetrievalDiagnostics(
+            _queryModelId,
+            UseReranking ? reranker?.ModelId : null,
+            path,
+            chunkCandidates,
+            chunkHits,
+            breadth.Cap,
+            breadth.TopScore,
+            breadth.Floor,
+            candidates,
+            [.. breadth.Retained.Select(c => ChatSource.From(c.Best, conversations))]);
     }
 
     /// <summary>

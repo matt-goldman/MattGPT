@@ -55,6 +55,17 @@ public class CohereCompatibleRerankerTests
     }
 
     [Fact]
+    public void ModelId_ReportsTheConfiguredRerankingModel()
+    {
+        // Benchmark runs report which reranker scored them; the reranker is what knows its model.
+        var reranker = Create(
+            new StubHandler(HttpStatusCode.OK, ResultsJson),
+            new LlmOptions { RerankingModelId = "rerank-pro" });
+
+        Assert.Equal("rerank-pro", reranker.ModelId);
+    }
+
+    [Fact]
     public async Task RerankAsync_UsesConfiguredEndpoint()
     {
         var handler = new StubHandler(HttpStatusCode.OK, ResultsJson);

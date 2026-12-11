@@ -1152,6 +1152,97 @@ public class RagServiceTests
         Assert.Contains($"SearchHash={BenchmarkLog.Hash("what did we decide about the power brick")}", row);
         Assert.DoesNotContain("power brick", row);
     }
+
+    // ── Benchmark diagnostics and per-request run labels ──
+
+    [Fact]
+    public async Task ChatAsync_ReturnsTheModelsTokenCounts()
+    {
+        var chatClient = new FakeChatClient(_ =>
+            new ChatResponse(new ChatMessage(ChatRole.Assistant, "Answer."))
+            {
+                Usage = new UsageDetails { InputTokenCount = 1234, OutputTokenCount = 56 },
+            });
+        var service = new RagService(
+            TestRetriever.Create(new FakeSearchVectorStore([])),
+            chatClient,
+            Options.Create(new RagOptions { Mode = RagMode.WithPrompt }),
+            Options.Create(new ChatSessionOptions()),
+            NullLogger<RagService>.Instance);
+
+        var result = await service.ChatAsync("query");
+
+        Assert.Equal(1234, result.PromptTokens);
+        Assert.Equal(56, result.CompletionTokens);
+    }
+
+    [Fact]
+    public async Task ChatAsync_AutoRetrieval_CarriesTheRetrievalsDiagnostics()
+    {
+        var repo = new FakeConversationRepository();
+        repo.Seed([MakeConversation("c1", "Power Brick", "65W is enough")]);
+        var options = new RagOptions { Mode = RagMode.WithPrompt, TopK = 5, MinScore = 0.5f };
+        var service = new RagService(
+            TestRetriever.Create(
+                new FakeSearchVectorStore([new("c1", 0.9f, "Power Brick", null)]), repo,
+                options: options),
+            new FakeChatClient("Answer."),
+            Options.Create(options),
+            Options.Create(new ChatSessionOptions()),
+            NullLogger<RagService>.Instance);
+
+        var result = await service.ChatAsync("query");
+
+        var diagnostics = result.Retrieval;
+        Assert.NotNull(diagnostics);
+        Assert.Equal(RetrievalPath.Vector, diagnostics.Path);
+        Assert.Single(diagnostics.Candidates);
+        Assert.Equal(["c1"], diagnostics.RetainedConversations.Select(s => s.ConversationId));
+    }
+
+    [Fact]
+    public async Task ChatAsync_NoAutomaticRetrieval_AttachesNoDiagnostics()
+    {
+        // ToolsOnly skips automatic retrieval: there is no retrieval to diagnose.
+        var service = CreateService([], ragOptions: new RagOptions { Mode = RagMode.ToolsOnly });
+
+        var result = await service.ChatAsync("query");
+
+        Assert.Null(result.Retrieval);
+    }
+
+    [Fact]
+    public async Task ChatAsync_WithRunLabel_UsesItForEveryRowOfTheTurn()
+    {
+        // The request's label overrides the configured one for the turn's retrieval rows, the chat
+        // row and the search tool's rows, so a scripted run can vary the label without restarting.
+        var repo = new FakeConversationRepository();
+        repo.Seed([MakeConversation("c1", "Power Brick", "65W is enough")]);
+        var retrieverLogger = new ListLogger<MemoryRetriever>();
+        var ragLogger = new ListLogger<RagService>();
+        var tool = CreateSearchMemoriesTool();
+        var options = new RagOptions
+        {
+            Mode = RagMode.Auto, TopK = 5, MinScore = 0.5f, BenchmarkRunLabel = "configured",
+        };
+        var service = new RagService(
+            TestRetriever.Create(
+                new FakeSearchVectorStore([new("c1", 0.9f, "Power Brick", null)]), repo,
+                options: options, logger: retrieverLogger),
+            new FakeChatClient("Answer."),
+            Options.Create(options),
+            Options.Create(new ChatSessionOptions()),
+            ragLogger,
+            searchMemoriesTool: tool);
+
+        await service.ChatAsync("query", runLabel: "request");
+
+        var retrievalRow = Assert.Single(retrieverLogger.Infos, m => m.StartsWith("Benchmark retrieval:"));
+        Assert.Contains("Run=request", retrievalRow);
+        var chatRow = Assert.Single(ragLogger.Infos, m => m.StartsWith("Benchmark chat:"));
+        Assert.Contains("Run=request", chatRow);
+        Assert.Equal("request", tool.RunLabel);
+    }
 }
 
 /// <summary>Fake IChatClient whose streaming response comes from a supplied sequence.</summary>

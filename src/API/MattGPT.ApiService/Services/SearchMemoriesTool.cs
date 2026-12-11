@@ -61,6 +61,12 @@ public class SearchMemoriesTool(
     public string? CurrentQuestion { get; set; }
 
     /// <summary>
+    /// The current turn's benchmark run label, set at the start of each chat turn: forwarded to
+    /// retrieval so this tool's rows carry the same label as the rest of the turn. Null outside a turn.
+    /// </summary>
+    public string? RunLabel { get; set; }
+
+    /// <summary>
     /// Creates an <see cref="AIFunction"/> wrapping <see cref="SearchMemoriesAsync"/>
     /// that can be passed to <see cref="ChatOptions.Tools"/>.
     /// </summary>
@@ -126,8 +132,9 @@ public class SearchMemoriesTool(
         try
         {
             // Semantic retrieval, using MinScore (the same threshold as WithPrompt mode).
-            var (relevant, conversationLookup, matchingChunks) = await retriever.RetrieveAsync(
-                query, limit, _options.MinScore, ExcludeConversationId, question: CurrentQuestion, ct: cancellationToken);
+            var (relevant, conversationLookup, matchingChunks, _) = await retriever.RetrieveAsync(
+                query, limit, _options.MinScore, ExcludeConversationId,
+                question: CurrentQuestion, runLabel: RunLabel, ct: cancellationToken);
 
             if (relevant.Count == 0)
             {

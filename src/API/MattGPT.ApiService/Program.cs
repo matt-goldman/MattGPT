@@ -40,6 +40,7 @@ app.UseOptionalAuthentication();
 app.MapConversationsEndpoints();
 app.MapSearchEndpoints();
 app.MapChatEndpoints();
+app.MapBenchmarkEndpoints();
 app.MapSettingsEndpoints();
 app.MapDiagnosticsEndpoints();
 app.MapNotificationsEndpoints();
