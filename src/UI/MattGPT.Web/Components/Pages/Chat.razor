@@ -2,11 +2,12 @@
 @page "/chat/conversation/{ConversationId}"
 @layout MattGPT.Web.Components.Layout.ChatLayout
 @rendermode InteractiveServer
+@using System.Globalization
 @using LumexUI.Shared.Icons
 @implements IAsyncDisposable
 @inject IChatService ChatService
 @inject IConversationService ConversationService
-@inject IJSRuntime JS
+@inject IJSRuntime Js
 @inject NavigationManager Navigation
 
 <PageTitle>Chat</PageTitle>
@@ -18,6 +19,7 @@
 }
 
 @* Collapsible sidebar — overlays chat area with fixed positioning (issue 037) *@
+@* TODO: Should this be in the layout? *@
 <div class="fixed inset-y-0 left-0 z-40 w-72 transform transition-transform duration-200 @(_sidebarOpen ? "translate-x-0" : "-translate-x-full")"
      style="top: 64px;">
     <ChatSidebar @ref="_sidebar"
@@ -105,167 +107,168 @@
 
     @* Message history *@
     <div class="relative flex-1 min-h-0">
-    <div class="h-full overflow-y-auto px-4 py-4" id="chat-messages">
-        <div class="max-w-4xl mx-auto space-y-4">
-            @if (_viewingConversationId is not null)
-            {
-                <div class="flex items-center gap-2">
-                    <span class="text-xs bg-default-200 text-default-600 rounded px-1.5 py-0.5">Imported</span>
-                    <h1 class="text-lg font-semibold truncate">@(_viewingTitle ?? "Imported Conversation")</h1>
-                </div>
-                <p class="text-default-400 text-xs">Read-only view of an imported conversation</p>
-            }
-            else
-            {
-                <h1 class="text-lg font-semibold truncate">@(_sessionTitle ?? "New Chat")</h1>
-                <p class="text-default-400 text-xs">Ask anything — responses are augmented with your imported conversation history.</p>
-            }
-            @if (_messages.Count == 0 && _viewingConversationId is null)
-            {
-                <div class="flex items-center justify-center h-full text-default-400 text-sm">
-                    <p>No messages yet. Type a message below to get started.</p>
-                </div>
-            }
-
-            @{
-                DateTimeOffset? prevDate = null;
-            }
-            @foreach (var msg in _messages)
-            {
-                @* Date separator when the day changes (issue 030) *@
-                @if (msg.Timestamp.HasValue)
+        <div class="h-full overflow-y-auto px-4 py-4" id="chat-messages">
+            <div class="max-w-4xl mx-auto space-y-4">
+                @if (_viewingConversationId is not null)
                 {
-                    var msgDate = msg.Timestamp.Value.LocalDateTime.Date;
-                    if (prevDate is null || prevDate.Value.Date != msgDate)
-                    {
-                        <div class="flex items-center gap-2 my-2">
-                            <div class="flex-1 border-t border-default-200"></div>
-                            <span class="text-xs text-default-400 whitespace-nowrap">@FormatDateSeparator(msg.Timestamp.Value)</span>
-                            <div class="flex-1 border-t border-default-200"></div>
-                        </div>
-                    }
-                    prevDate = msg.Timestamp.Value;
-                }
-
-                @if (msg.Role == "user")
-                {
-                    <div class="flex justify-end">
-                        <div class="max-w-lg">
-                            <div class="bg-primary text-white rounded-2xl rounded-tr-sm px-4 py-2 text-sm">
-                                @msg.Content
-                            </div>
-                            @if (msg.Timestamp.HasValue)
-                            {
-                                <div class="text-xs text-default-400 text-right mt-0.5 pr-1">@FormatTimestamp(msg.Timestamp.Value)</div>
-                            }
-                        </div>
+                    <div class="flex items-center gap-2">
+                        <span class="text-xs bg-default-200 text-default-600 rounded px-1.5 py-0.5">Imported</span>
+                        <h1 class="text-lg font-semibold truncate">@(_viewingTitle ?? "Imported Conversation")</h1>
                     </div>
+                    <p class="text-default-400 text-xs">Read-only view of an imported conversation</p>
                 }
                 else
                 {
-                    <div class="space-y-1">
-                        <div class="flex justify-start">
-                            <div class="max-w-2xl bg-default-100 rounded-2xl rounded-tl-sm px-4 py-3 text-sm">
-                                <MarkdownContent Content="@msg.Content" />
-                            </div>
-                        </div>
-                        @if (msg.Timestamp.HasValue)
-                        {
-                            <div class="text-xs text-default-400 ml-1">@FormatTimestamp(msg.Timestamp.Value)</div>
-                        }
-
-                        @if (msg.Sources is { Count: > 0 })
-                        {
-                            <div class="ml-2">
-                                <details class="text-xs text-default-400">
-                                    <summary class="cursor-pointer hover:text-default-600 select-none">
-                                        @msg.Sources.Count source(s) used
-                                    </summary>
-                                    <div class="mt-2 space-y-1 pl-2 border-l-2 border-default-200">
-                                        @foreach (var src in msg.Sources)
-                                        {
-                                            <div class="text-xs">
-                                                @if (src.IsChatSession && Guid.TryParse(src.ConversationId, out var sourceSessionId))
-                                                {
-                                                    <a href="/chat"
-                                                       class="font-medium text-primary hover:underline cursor-pointer"
-                                                       @onclick="() => LoadSession(sourceSessionId)"
-                                                       @onclick:preventDefault>@(src.Title ?? "Untitled chat")</a>
-                                                }
-                                                else
-                                                {
-                                                    <a href="/chat/conversation/@src.ConversationId"
-                                                       class="font-medium text-primary hover:underline cursor-pointer"
-                                                       @onclick="() => LoadImportedConversation(src.ConversationId)"
-                                                       @onclick:preventDefault>@(src.Title ?? "Untitled")</a>
-                                                }
-                                                <span class="text-default-400 ml-1">(score: @src.Score.ToString("F2"))</span>
-                                                @if (!string.IsNullOrWhiteSpace(src.Summary))
-                                                {
-                                                    <p class="text-default-400 mt-0.5 line-clamp-2">@src.Summary</p>
-                                                }
-                                            </div>
-                                        }
-                                    </div>
-                                </details>
-                            </div>
-                        }
+                    <h1 class="text-lg font-semibold truncate">@(_sessionTitle ?? "New Chat")</h1>
+                    <p class="text-default-400 text-xs">Ask anything — responses are augmented with your imported conversation history.</p>
+                }
+                @if (_messages.Count == 0 && _viewingConversationId is null)
+                {
+                    <div class="flex items-center justify-center h-full text-default-400 text-sm">
+                        <p>No messages yet. Type a message below to get started.</p>
                     </div>
                 }
-            }
 
-            @if (_isThinking)
-            {
-                <div class="flex justify-start">
-                    <div class="bg-default-100 rounded-2xl rounded-tl-sm px-4 py-3">
-                        @if (_streamingContent.Length == 0)
+                @{
+                    DateTimeOffset? prevDate = null;
+                }
+                @foreach (var msg in _messages)
+                {
+                    @* Date separator when the day changes (issue 030) *@
+                    @if (msg.Timestamp.HasValue)
+                    {
+                        var msgDate = msg.Timestamp.Value.LocalDateTime.Date;
+                        if (prevDate is null || prevDate.Value.Date != msgDate)
                         {
-                            @if (!string.IsNullOrEmpty(_toolStatus))
-                            {
-                                @* Tool-calling status indicator (issue 032) *@
-                                <div class="flex items-center gap-2 text-sm text-default-500">
-                                    <span class="inline-flex gap-0.5">
-                                        <span class="animate-bounce" style="animation-delay:0ms">●</span>
-                                        <span class="animate-bounce" style="animation-delay:150ms">●</span>
-                                        <span class="animate-bounce" style="animation-delay:300ms">●</span>
-                                    </span>
-                                    <span>@_toolStatus</span>
+                            <div class="flex items-center gap-2 my-2">
+                                <div class="flex-1 border-t border-default-200"></div>
+                                <span class="text-xs text-default-400 whitespace-nowrap">@FormatDateSeparator(msg.Timestamp.Value)</span>
+                                <div class="flex-1 border-t border-default-200"></div>
+                            </div>
+                        }
+                        prevDate = msg.Timestamp.Value;
+                    }
+
+                    @if (msg.Role == "user")
+                    {
+                        <div class="flex justify-end">
+                            <div class="max-w-lg">
+                                <div class="bg-primary text-white rounded-2xl rounded-tr-sm px-4 py-2 text-sm">
+                                    @msg.Content
                                 </div>
+                                @if (msg.Timestamp.HasValue)
+                                {
+                                    <div class="text-xs text-default-400 text-right mt-0.5 pr-1">@FormatTimestamp(msg.Timestamp.Value)</div>
+                                }
+                            </div>
+                        </div>
+                    }
+                    else
+                    {
+                        <div class="space-y-1">
+                            <div class="flex justify-start">
+                                <div class="max-w-2xl bg-default-100 rounded-2xl rounded-tl-sm px-4 py-3 text-sm">
+                                    <MarkdownContent Content="@msg.Content" />
+                                </div>
+                            </div>
+                            @if (msg.Timestamp.HasValue)
+                            {
+                                <div class="text-xs text-default-400 ml-1">@FormatTimestamp(msg.Timestamp.Value)</div>
+                            }
+
+                            @if (msg.Sources is { Count: > 0 })
+                            {
+                                <div class="ml-2">
+                                    <details class="text-xs text-default-400">
+                                        <summary class="cursor-pointer hover:text-default-600 select-none">
+                                            @msg.Sources.Count source(s) used
+                                        </summary>
+                                        <div class="mt-2 space-y-1 pl-2 border-l-2 border-default-200">
+                                            @foreach (var src in msg.Sources)
+                                            {
+                                                <div class="text-xs">
+                                                    @if (src.IsChatSession && Guid.TryParse(src.ConversationId, out var sourceSessionId))
+                                                    {
+                                                        <a href="/chat"
+                                                           class="font-medium text-primary hover:underline cursor-pointer"
+                                                           @onclick="() => LoadSession(sourceSessionId)"
+                                                           @onclick:preventDefault>@(src.Title ?? "Untitled chat")</a>
+                                                    }
+                                                    else
+                                                    {
+                                                        <a href="/chat/conversation/@src.ConversationId"
+                                                           class="font-medium text-primary hover:underline cursor-pointer"
+                                                           @onclick="() => LoadImportedConversation(src.ConversationId)"
+                                                           @onclick:preventDefault>@(src.Title ?? "Untitled")</a>
+                                                    }
+                                                    <span class="text-default-400 ml-1">(score: @src.Score.ToString("F2", CultureInfo.InvariantCulture))</span>
+                                                    @if (!string.IsNullOrWhiteSpace(src.Summary))
+                                                    {
+                                                        <p class="text-default-400 mt-0.5 line-clamp-2">@src.Summary</p>
+                                                    }
+                                                </div>
+                                            }
+                                        </div>
+                                    </details>
+                                </div>
+                            }
+                        </div>
+                    }
+                }
+
+                @if (_isThinking)
+                {
+                    <div class="flex justify-start">
+                        <div class="bg-default-100 rounded-2xl rounded-tl-sm px-4 py-3">
+                            @if (_streamingContent.Length == 0)
+                            {
+                                @if (!string.IsNullOrEmpty(_toolStatus))
+                                {
+                                    @* Tool-calling status indicator (issue 032) *@
+                                    <div class="flex items-center gap-2 text-sm text-default-500">
+                                        <span class="inline-flex gap-0.5">
+                                            <span class="animate-bounce" style="animation-delay:0ms">●</span>
+                                            <span class="animate-bounce" style="animation-delay:150ms">●</span>
+                                            <span class="animate-bounce" style="animation-delay:300ms">●</span>
+                                        </span>
+                                        <span>@_toolStatus</span>
+                                    </div>
+                                }
+                                else
+                                {
+                                    <LumexSpinner Color="@ThemeColor.Primary" Size="@Size.Small" />
+                                }
                             }
                             else
                             {
-                                <LumexSpinner Color="@ThemeColor.Primary" Size="@Size.Small" />
+                                <div class="max-w-2xl text-sm">
+                                    <MarkdownContent Content="@_streamingContent.ToString()" />
+                                </div>
                             }
-                        }
-                        else
-                        {
-                            <div class="max-w-2xl text-sm">
-                                <MarkdownContent Content="@_streamingContent.ToString()" />
-                            </div>
-                        }
+                        </div>
                     </div>
-                </div>
-            }
+                }
 
-            @if (!string.IsNullOrEmpty(_errorMessage))
-            {
-                <LumexAlert Color="@ThemeColor.Danger" Title="Error">
-                    @_errorMessage
-                </LumexAlert>
-            }
+                @if (!string.IsNullOrEmpty(_errorMessage))
+                {
+                    <LumexAlert Color="@ThemeColor.Danger" Title="Error">
+                        @_errorMessage
+                    </LumexAlert>
+                }
+            </div>
         </div>
-    </div>
 
-    @* Scroll-to-top button — chat.js shows it once the list is scrolled down *@
-    <button id="chat-scroll-top"
-            class="hidden absolute bottom-4 right-6 z-10 p-2 rounded-full bg-default-100 border border-default-200 shadow-md hover:bg-default-200 transition-colors"
-            @onclick="ScrollToTop"
-            title="Scroll to top"
-            aria-label="Scroll to top">
-        <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5 text-default-600" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 15l7-7 7 7" />
-        </svg>
-    </button>
+        @* Scroll-to-top button — chat.js shows it once the list is scrolled down *@
+        @* TODO: replace with LumexButton, using a LumexIcon *@
+        <button id="chat-scroll-top"
+                class="hidden absolute bottom-4 right-6 z-10 p-2 rounded-full bg-default-100 border border-default-200 shadow-md hover:bg-default-200 transition-colors"
+                @onclick="ScrollToTop"
+                title="Scroll to top"
+                aria-label="Scroll to top">
+            <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5 text-default-600" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 15l7-7 7 7" />
+            </svg>
+        </button>
     </div>
 
     @* Input area — hidden when viewing imported conversation *@
@@ -291,6 +294,7 @@
                         <SendAltIcon />
                     </LumexButton>
                 </div>
+                
             </LumexCard>
             </div>
         </div>
@@ -362,7 +366,7 @@
     {
         if (firstRender)
         {
-            _jsModule = await JS.InvokeAsync<IJSObjectReference>("import", "./js/chat.js");
+            _jsModule = await Js.InvokeAsync<IJSObjectReference>("import", "./js/chat.js");
             await _jsModule.InvokeVoidAsync("preventEnterNewline", _textareaRef);
             await _jsModule.InvokeVoidAsync("toggleOnScroll", "chat-messages", "chat-scroll-top", 300);
         }
@@ -376,7 +380,7 @@
 
     public async ValueTask DisposeAsync()
     {
-        _streamCts?.Cancel();
+        await _streamCts?.CancelAsync()!;
         _streamCts?.Dispose();
         ResetRecordState();
         if (_jsModule is not null)
@@ -505,12 +509,13 @@
                 // Map imported roles to display format.
                 var role = msg.Role switch
                 {
-                    "user" => "user",
+                    "user"      => "user",
                     "assistant" => "assistant",
-                    "system" => "assistant", // show system messages in the assistant style
-                    "tool" => "assistant",
-                    _ => msg.Role,
+                    "system"    => "assistant", // show system messages in the assistant style
+                    "tool"      => "assistant",
+                    _           => msg.Role,
                 };
+                
                 if (!string.IsNullOrWhiteSpace(msg.Content))
                 {
                     DateTimeOffset? ts = msg.CreateTime.HasValue
@@ -601,11 +606,17 @@
             return;
         }
 
-        // A regeneration request reports Ready only if the job couldn't be queued; don't auto-download then.
-        if (_recordStatus == "Ready" && !regenerate)
-            await DownloadRecordAsync();
-        else if (_recordStatus == "Pending")
-            StartRecordPolling(conversationId);
+        
+        switch (_recordStatus)
+        {
+            // A regeneration request reports Ready only if the job couldn't be queued; don't auto-download then.
+            case "Ready" when !regenerate:
+                await DownloadRecordAsync();
+                break;
+            case "Pending":
+                StartRecordPolling(conversationId);
+                break;
+        }
     }
 
     /// <summary>Polls until the record is no longer pending (ready, or failed back to none), then updates the button.</summary>
@@ -667,7 +678,7 @@
     }
 
     /// <summary>
-    /// Start a new chat session pre-loaded with the currently viewed imported conversation as context (issue 034).
+    /// Start a new chat session preloaded with the currently viewed imported conversation as context (issue 034).
     /// </summary>
     private async Task ContinueConversation()
     {
@@ -701,7 +712,7 @@
 
     private async Task HandleKeyDown(KeyboardEventArgs e)
     {
-        if (e.Key == "Enter" && !e.ShiftKey && !string.IsNullOrWhiteSpace(_inputText) && !_isThinking)
+        if (e is { Key: "Enter", ShiftKey: false } && !string.IsNullOrWhiteSpace(_inputText) && !_isThinking)
         {
             await SendMessage();
         }
@@ -721,7 +732,7 @@
         _autoScroll = true;
         StateHasChanged();
 
-        _streamCts?.Cancel();
+        await _streamCts?.CancelAsync()!;
         _streamCts?.Dispose();
         _streamCts = new CancellationTokenSource();
         var ct = _streamCts.Token;
@@ -739,11 +750,10 @@
                     case SessionChatEvent session:
                         _sessionId = session.SessionId;
                         // Update session title from input on first message.
-                        if (_sessionTitle is null)
-                            _sessionTitle = text.Length > 60 ? text[..60] + "…" : text;
+                        _sessionTitle ??= text.Length > 60 ? text[..60] + "…" : text;
                         // Update URL without triggering Blazor navigation (issue 033)
                         if (_jsModule is not null)
-                            await _jsModule.InvokeVoidAsync("pushState", "/chat");
+                            await _jsModule.InvokeVoidAsync("pushState", ct, "/chat");
                         break;
 
                     case TokenChatEvent token:
@@ -752,7 +762,7 @@
                         responseTimestamp = DateTimeOffset.UtcNow;
                         // Only scroll if user is near bottom (issue 035)
                         if (_jsModule is not null)
-                            _autoScroll = await _jsModule.InvokeAsync<bool>("isNearBottom", "chat-messages", 150);
+                            _autoScroll = await _jsModule.InvokeAsync<bool>("isNearBottom", ct, "chat-messages", 150);
                         StateHasChanged();
                         break;
 
@@ -769,7 +779,7 @@
                         break;
 
                     case SourcesChatEvent sourcesEvt:
-                        sources = sourcesEvt.Sources.ToList();
+                        sources = [.. sourcesEvt.Sources];
                         break;
 
                     case ErrorChatEvent error:
@@ -794,7 +804,7 @@
         }
         catch (OperationCanceledException)
         {
-            // Stream was cancelled by navigation / new chat — not an error.
+            // Stream was canceled by navigation / new chat — not an error.
         }
         catch (Exception ex)
         {
@@ -822,8 +832,8 @@
         var local = ts.ToLocalTime();
         var now = DateTimeOffset.Now;
         return local.Date == now.Date
-            ? local.ToString("h:mm tt")
-            : local.ToString("MMM d, h:mm tt");
+            ? local.ToString("h:mm tt", CultureInfo.InvariantCulture)
+            : local.ToString("MMM d, h:mm tt", CultureInfo.InvariantCulture);
     }
 
     private static string FormatDateSeparator(DateTimeOffset ts)
@@ -831,8 +841,7 @@
         var local = ts.ToLocalTime();
         var now = DateTimeOffset.Now;
         if (local.Date == now.Date) return "Today";
-        if (local.Date == now.Date.AddDays(-1)) return "Yesterday";
-        return local.ToString("MMMM d, yyyy");
+        return local.Date == now.Date.AddDays(-1) ? "Yesterday" : local.ToString("MMMM d, yyyy", CultureInfo.InvariantCulture);
     }
 
     private record ChatMessage(string Role, string Content, List<ChatSource>? Sources, DateTimeOffset? Timestamp = null);
